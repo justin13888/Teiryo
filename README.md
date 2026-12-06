@@ -8,13 +8,15 @@ A daemon (`teiryod`) polls subscription usage across LLM providers and accounts,
 
 ## Quick Start
 
-Prebuilt binaries cover x86_64/aarch64 Linux (glibc 2.35+) and Apple-silicon macOS. Quit any running `teiryo`, then:
+Prebuilt binaries cover x86_64/aarch64 Linux (glibc 2.35+) and Apple-silicon macOS. The same command installs and upgrades:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/justin13888/Teiryo/master/scripts/install.sh | sh
 # curl -fsSL https://raw.githubusercontent.com/justin13888/Teiryo/master/scripts/install.sh | sh -s -- --version <version>
 teiryo
 ```
+
+The installer puts `teiryo` and `teiryod` in `~/.local/bin` (or `--dir`, `$TEIRYO_INSTALL_DIR`) and restarts your daemon; other users' daemons on a shared host are left alone. Open TUIs keep running the old build until you relaunch them. If a daemon from an older version is still running anyway (an upgrade by other means, or a remote host), `teiryo` replaces it on launch.
 
 Example version:
 
@@ -25,10 +27,10 @@ commit:   f78c2ce0f940 (2026-10-17T17:52:31+02:00)
 profile:  release
 rustc:    rustc 1.99.1 (58cf8f9c3 2026-10-13)
 built:    2026-10-18T19:55:42Z
-protocol: v9
+protocol: v10
 ```
 
-To uninstall, quit `teiryo`, run `pkill -x teiryod`, and delete `teiryo` and `teiryod` from the install directory.
+To uninstall, quit `teiryo`, run `pkill -x -u "$USER" teiryod`, and delete `teiryo` and `teiryod` from the install directory.
 
 > [!NOTE]
 > - macOS browser downloads are quarantined (binaries aren't notarized): `xattr -d com.apple.quarantine teiryo teiryod`.
@@ -36,7 +38,7 @@ To uninstall, quit `teiryo`, run `pkill -x teiryod`, and delete `teiryo` and `te
 
 ### Remote daemon over SSH
 
-Install Teiryo on the remote host (same version), then:
+Install (or upgrade) Teiryo on the remote host to the same version, then:
 
 ```bash
 teiryo --ssh user@host
