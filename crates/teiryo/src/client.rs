@@ -10,9 +10,11 @@
 //! The handshake and the frames are the same over both.
 
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
+use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
@@ -20,12 +22,18 @@ use tokio_util::codec::{Framed, LengthDelimitedCodec};
 use teiryo_core::protocol::codec::{decode_frame, encode_frame, framed};
 use teiryo_core::protocol::handshake::{client_handshake, PROTOCOL_VERSION};
 use teiryo_core::protocol::ssh::{lacks_bridge, SshTarget};
-use teiryo_core::protocol::transport::{BoxedTransport, Transport};
+use teiryo_core::protocol::transport::{replace_daemon, BoxedTransport, Transport};
 use teiryo_core::{
     AccountStatus, ConfigState, HandshakeError, PollEvent, PollId, Request, Response, WireError,
 };
 
-use crate::spawn::connect_or_spawn;
+use crate::spawn::{connect_or_spawn, installed_protocol};
+
+/// Whether this process has already replaced a stale daemon. Once is enough
+/// for the case it exists for — a daemon left running across an upgrade — and
+/// the limit keeps two TUIs of different versions from replacing each other's
+/// daemon back and forth for as long as both run.
+static REPLACED_DAEMON: AtomicBool = AtomicBool::new(false);
 
 /// Where the daemon is.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,6 +120,21 @@ pub enum ClientError {
         /// The reason, usually ssh's last stderr line.
         why: String,
     },
+    /// The local daemon speaks another protocol version, and stopping it so
+    /// the matching one could start failed.
+    Replace {
+        /// The stale daemon's protocol version, where it said.
+        daemon: Option<u16>,
+        /// Why it could not be stopped.
+        why: std::io::Error,
+    },
+    /// The installed `teiryod` speaks another protocol version than this
+    /// TUI: teiryo was upgraded (or downgraded) while this one ran, so
+    /// replacing the daemon would only start another it cannot talk to.
+    ClientOutdated {
+        /// The installed daemon's protocol version.
+        installed: u16,
+    },
     /// The daemon closed the connection.
     Closed,
 }
@@ -142,6 +165,18 @@ impl std::fmt::Display for ClientError {
                 "the teiryod on {host} has no `bridge` command, so it is older than this \
                  client — install the matching teiryod there and relaunch teiryo"
             ),
+            ClientError::Replace { daemon, why } => write!(
+                f,
+                "the running daemon speaks protocol {}, this client v{PROTOCOL_VERSION}, \
+                 and stopping it failed: {why}",
+                daemon_version_label(*daemon)
+            ),
+            ClientError::ClientOutdated { installed } => write!(
+                f,
+                "the installed teiryod speaks protocol v{installed}, this teiryo \
+                 v{PROTOCOL_VERSION}: teiryo was upgraded while this one ran — \
+                 quit and relaunch teiryo"
+            ),
             ClientError::Closed => f.write_str("daemon closed the connection"),
         }
     }
@@ -171,6 +206,7 @@ pub fn version_mismatch(err: &ClientError) -> Option<Option<u16>> {
         ClientError::Handshake(HandshakeError::VersionMismatch { theirs, .. }) => {
             Some(Some(*theirs))
         }
+        ClientError::Replace { daemon, .. } => Some(*daemon),
         _ => None,
     }
 }
@@ -208,7 +244,11 @@ pub fn version_mismatch_message(daemon: Option<u16>, target: &Target) -> String 
 /// `None` for a failure worth retrying.
 fn incompatible_message(err: &ClientError, target: &Target) -> Option<String> {
     match err {
-        ClientError::NoBridge { .. } => Some(err.to_string()),
+        ClientError::NoBridge { .. } | ClientError::ClientOutdated { .. } => Some(err.to_string()),
+        ClientError::Replace { daemon, why } => Some(format!(
+            "{} (stopping it failed: {why})",
+            version_mismatch_message(*daemon, target)
+        )),
         _ => version_mismatch(err).map(|daemon| version_mismatch_message(daemon, target)),
     }
 }
@@ -235,11 +275,50 @@ impl Client {
     pub async fn connect(target: &Target) -> Result<Self, ClientError> {
         match target {
             Target::Local => {
-                let stream = connect_or_spawn().await?;
-                Self::handshake(stream, HANDSHAKE_TIMEOUT).await
+                let mut stream = connect_or_spawn().await?;
+                match exchange(&mut stream, HANDSHAKE_TIMEOUT).await {
+                    Ok(daemon_commit) => Ok(Self {
+                        framed: framed(Box::new(stream)),
+                        daemon_commit,
+                    }),
+                    Err(e) => match version_mismatch(&e) {
+                        Some(daemon) => Self::replace_stale(stream, daemon, e).await,
+                        None => Err(e),
+                    },
+                }
             }
             Target::Ssh(ssh) => Self::connect_ssh(ssh, HANDSHAKE_TIMEOUT).await,
         }
+    }
+
+    /// The local daemon on `stream` speaks protocol `daemon`, not ours
+    /// (`mismatch` says so): stop it and connect to the one this TUI spawns
+    /// in its place. That is a daemon left running across an upgrade, and
+    /// nothing the user could do about it by hand is better than this.
+    ///
+    /// Not when the `teiryod` this TUI would spawn speaks another version
+    /// still: then it is the TUI that is stale, and the user is told to
+    /// relaunch it. Nor a second time in one process ([`REPLACED_DAEMON`]),
+    /// where `mismatch` is returned as is.
+    async fn replace_stale(
+        stream: UnixStream,
+        daemon: Option<u16>,
+        mismatch: ClientError,
+    ) -> Result<Self, ClientError> {
+        match installed_protocol().await {
+            Some(PROTOCOL_VERSION) => {}
+            Some(installed) => return Err(ClientError::ClientOutdated { installed }),
+            // Nothing this TUI could start would answer: say what is wrong
+            // with the daemon there is.
+            None => return Err(mismatch),
+        }
+        if REPLACED_DAEMON.swap(true, Ordering::SeqCst) {
+            return Err(mismatch);
+        }
+        replace_daemon(stream)
+            .await
+            .map_err(|why| ClientError::Replace { daemon, why })?;
+        Self::handshake(connect_or_spawn().await?, HANDSHAKE_TIMEOUT).await
     }
 
     /// Run ssh to `ssh`'s host and complete the handshake over its stdio,
@@ -682,6 +761,41 @@ mod tests {
             .unwrap();
         let status = child.wait().unwrap();
         assert!(status.success(), "writing {}: {status:?}", path.display());
+    }
+
+    /// An installed teiryod of another version means this TUI is the stale
+    /// one: it is final, and the user is told to relaunch, not to kill a
+    /// daemon that the same binary would only bring back.
+    #[test]
+    fn an_outdated_client_is_told_to_relaunch_and_not_retried() {
+        let err = ClientError::ClientOutdated {
+            installed: PROTOCOL_VERSION + 1,
+        };
+        let message = incompatible_message(&err, &Target::Local).expect("not retried");
+        assert!(
+            message.contains(&format!(
+                "installed teiryod speaks protocol v{}, this teiryo v{PROTOCOL_VERSION}",
+                PROTOCOL_VERSION + 1
+            )),
+            "{message}"
+        );
+        assert!(message.contains("relaunch teiryo"), "{message}");
+        assert!(!message.contains("pkill"), "{message}");
+        assert_eq!(version_mismatch(&err), None);
+    }
+
+    /// A stale daemon that could not be stopped is still a mismatch — final,
+    /// with the manual remedy — and the message says why stopping failed.
+    #[test]
+    fn a_failed_replacement_names_the_cause_and_the_manual_remedy() {
+        let err = ClientError::Replace {
+            daemon: Some(PROTOCOL_VERSION - 1),
+            why: std::io::Error::other("still holds the lock"),
+        };
+        assert_eq!(version_mismatch(&err), Some(Some(PROTOCOL_VERSION - 1)));
+        let message = incompatible_message(&err, &Target::Local).expect("not retried");
+        assert!(message.contains("pkill teiryod"), "{message}");
+        assert!(message.contains("still holds the lock"), "{message}");
     }
 
     /// ssh refusing to connect reaches the user in ssh's own words, naming

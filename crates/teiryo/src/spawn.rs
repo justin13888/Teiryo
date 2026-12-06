@@ -1,13 +1,17 @@
 //! Spawn-on-demand of a local `teiryod`.
 //!
-//! The TUI never manages the daemon's lifecycle beyond this: if the socket is
-//! unreachable it spawns `teiryod` detached (tmux's client/server pattern) and
-//! retries the connection. How is [`teiryo_core::protocol::transport`]'s, which
-//! `teiryod bridge` shares; which binary, and how a failure reads, is this
-//! module's.
+//! The TUI manages the daemon's lifecycle no further than this: if the socket
+//! is unreachable it spawns `teiryod` detached (tmux's client/server pattern)
+//! and retries the connection, and if the daemon there speaks another
+//! protocol version it replaces it with this one (see
+//! [`crate::client::Client::connect`]). How to spawn is
+//! [`teiryo_core::protocol::transport`]'s, which `teiryod bridge` shares;
+//! which binary, and how a failure reads, is this module's.
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
 
 use teiryo_core::protocol::transport::{self, SpawnError};
 use tokio::net::UnixStream;
@@ -22,11 +26,49 @@ fn sibling_daemon() -> Option<PathBuf> {
 
 /// Locate the `teiryod` binary: next to the current executable first, then
 /// `$PATH`.
-fn daemon_binary() -> PathBuf {
+pub(crate) fn daemon_binary() -> PathBuf {
     match sibling_daemon() {
         Some(sibling) if sibling.is_file() => sibling,
         _ => PathBuf::from("teiryod"),
     }
+}
+
+/// How long `teiryod -V` may take before its answer is given up on.
+const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The protocol version of the `teiryod` this TUI would spawn, from its `-V`;
+/// `None` when it cannot be run or does not say. Replacing a stale daemon is
+/// worth it only when this is the TUI's own version: anything else would
+/// start a daemon just as incompatible as the one it replaced.
+pub(crate) async fn installed_protocol() -> Option<u16> {
+    let output = tokio::time::timeout(
+        VERSION_TIMEOUT,
+        tokio::process::Command::new(daemon_binary())
+            .arg("-V")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    protocol_of(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// The version on the `protocol: vN` line of a `-V` text
+/// ([`teiryo_core::version::long_version`]).
+fn protocol_of(version_text: &str) -> Option<u16> {
+    version_text.lines().find_map(|line| {
+        line.strip_prefix("protocol:")?
+            .trim()
+            .strip_prefix('v')?
+            .parse()
+            .ok()
+    })
 }
 
 /// Why the daemon could not even be launched. A missing binary is the common
@@ -62,6 +104,26 @@ pub async fn connect_or_spawn() -> Result<UnixStream, ClientError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Read from what `-V` actually prints, so the two cannot drift.
+    #[test]
+    fn protocol_is_read_from_the_version_text() {
+        let text = teiryo_core::version::long_version("teiryod", &teiryo_core::build_info!());
+        assert_eq!(
+            protocol_of(&text),
+            Some(teiryo_core::protocol::handshake::PROTOCOL_VERSION)
+        );
+        assert_eq!(protocol_of("teiryod 1\nprotocol: v9\n"), Some(9));
+    }
+
+    /// A `-V` that names no protocol (one from before it did, or not a
+    /// teiryod at all) is unknown, never a guess.
+    #[test]
+    fn a_version_text_without_a_protocol_is_unknown() {
+        assert_eq!(protocol_of("teiryod 2026.01.01-abc\ncommit: abc"), None);
+        assert_eq!(protocol_of("protocol: ten"), None);
+        assert_eq!(protocol_of(""), None);
+    }
 
     #[test]
     fn missing_daemon_error_names_both_ways_to_get_it() {

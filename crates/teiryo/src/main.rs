@@ -121,6 +121,11 @@ async fn run(target: Target) -> Result<(), Box<dyn std::error::Error>> {
         Err(e) => match version_mismatch(&e) {
             Some(daemon) => {
                 match target.host() {
+                    None if matches!(e, client::ClientError::Replace { .. }) => eprintln!(
+                        "teiryo: {e}.\n\
+                         Stop it by hand (e.g. `pkill teiryod`) and relaunch — \
+                         teiryo will respawn the matching daemon automatically."
+                    ),
                     None => eprintln!(
                         "teiryo: the running daemon speaks protocol {}; this client is \
                          v{PROTOCOL_VERSION}.\n\
