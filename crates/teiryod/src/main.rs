@@ -131,12 +131,11 @@ fn main() -> anyhow::Result<()> {
 }
 
 /// `teiryod bridge`: connect to this host's daemon (spawning this very binary
-/// as the daemon when nothing listens) and relay stdio to it. Stdout is the
+/// as the daemon when nothing listens, and replacing one of another protocol
+/// version) and relay stdio to it. Stdout is the
 /// client's stream, so nothing but relayed bytes may reach it; errors go to
 /// stderr, which ssh carries back for the client to show.
 fn bridge() -> ! {
-    use teiryo_core::protocol::transport::{connect_or_spawn, SpawnError};
-
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -150,10 +149,7 @@ fn bridge() -> ! {
     let result = runtime.block_on(async {
         let binary = std::env::current_exe()
             .map_err(|e| format!("cannot locate this executable to start the daemon: {e}"))?;
-        let socket = connect_or_spawn(&binary).await.map_err(|e| match e {
-            SpawnError::Launch(e) => format!("cannot start {}: {e}", binary.display()),
-            SpawnError::NeverBound(message) => message,
-        })?;
+        let socket = teiryod::bridge::connect_current(&binary).await?;
         teiryod::bridge::relay(tokio::io::stdin(), tokio::io::stdout(), socket)
             .await
             .map_err(|e| format!("relay failed: {e}"))

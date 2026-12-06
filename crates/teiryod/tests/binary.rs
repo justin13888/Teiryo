@@ -296,6 +296,62 @@ mod binding {
             stop_daemon(&scratch).await;
         }
 
+        /// A daemon left running across an upgrade, as far as the bridge can
+        /// tell: a process that holds the instance lock, listens on the
+        /// socket, and rejects every hello naming `version` as its own.
+        /// Returns once it listens.
+        fn stale_daemon(scratch: &Scratch, version: u16) -> std::process::Child {
+            use std::io::BufRead;
+
+            let socket = scratch.socket();
+            let mut child = Command::new("perl")
+                .arg("-e")
+                .arg(
+                    r#"use Fcntl ":flock"; use IO::Socket::UNIX; use Socket;
+                       open(my $l, ">>", $ARGV[0]) or die "open: $!";
+                       flock($l, LOCK_EX) or die "flock: $!";
+                       my $s = IO::Socket::UNIX->new(Type => SOCK_STREAM, Local => $ARGV[1],
+                                                     Listen => 8) or die "listen: $!";
+                       $| = 1; print "ready\n";
+                       while (my $c = $s->accept) {
+                         my $hello; sysread($c, $hello, 6);
+                         syswrite($c, pack("Cv", 1, $ARGV[2])); close($c);
+                       }"#,
+                )
+                .arg(teiryo_core::paths::lock_path(&socket))
+                .arg(&socket)
+                .arg(version.to_string())
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .expect("perl should be spawnable");
+            let mut line = String::new();
+            std::io::BufReader::new(child.stdout.take().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            assert_eq!(line, "ready\n");
+            child
+        }
+
+        /// A daemon of another protocol version on the socket is stopped and
+        /// replaced by this one, so the client behind the bridge reaches a
+        /// daemon of the version installed on the host.
+        #[tokio::test]
+        async fn the_bridge_replaces_a_stale_daemon() {
+            let scratch = Scratch::new();
+            let mut stale = stale_daemon(&scratch, PROTOCOL_VERSION - 1);
+
+            let mut child = bridge(&scratch);
+            session(stdio(&mut child), &scratch).await;
+            let status = bounded("the bridge to exit", child.wait()).await.unwrap();
+            assert!(status.success(), "exit status {status:?}");
+
+            use std::os::unix::process::ExitStatusExt;
+            let stale = stale.wait().unwrap();
+            assert_eq!(stale.signal(), Some(libc::SIGTERM), "{stale:?}");
+        }
+
         /// A stand-in for ssh: checks ssh's own options, drops them and the
         /// host, and runs the remote command through a shell as sshd would,
         /// in the scratch environment.

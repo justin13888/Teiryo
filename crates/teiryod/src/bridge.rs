@@ -6,10 +6,59 @@
 //! and copies bytes both ways until either side closes. It never reads what
 //! it copies, so the client's handshake reaches the daemon unchanged and the
 //! daemon alone decides whether the client's protocol version is its own.
+//!
+//! Before relaying, it checks the daemon against itself ([`connect_current`]):
+//! the bridge *is* this host's installed `teiryod`, so a daemon that rejects
+//! its version was left running across an upgrade here, and is replaced.
 
 use std::io;
+use std::path::Path;
+use std::time::Duration;
 
+use teiryo_core::protocol::transport::{connect_or_spawn, replace_daemon, SpawnError};
+use teiryo_core::{client_handshake, HandshakeError, PROTOCOL_VERSION};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::UnixStream;
+
+/// This build's commit, announced in the probe's handshake.
+const BRIDGE_COMMIT: &str = env!("TEIRYO_COMMIT_HASH");
+
+/// How long the probe waits for the daemon's verdict. A freshly spawned
+/// daemon may take ~5 s to answer (see the TUI's `HANDSHAKE_TIMEOUT`); one
+/// that takes longer is left for the client's own handshake to judge.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Connect to this host's daemon, spawning `binary` if nothing listens, and
+/// make sure it is one of this build's protocol version: a probe handshake
+/// in this build's name, and on a reject the stale daemon is stopped and
+/// `binary` started in its place. The connection returned is a fresh one,
+/// on which nothing has been sent, for the client's own handshake.
+///
+/// Anything but a reject — an accept, a timeout, a dropped connection — is
+/// left for the client's handshake to meet and report.
+pub async fn connect_current(binary: &Path) -> Result<UnixStream, String> {
+    let connect = || async {
+        connect_or_spawn(binary).await.map_err(|e| match e {
+            SpawnError::Launch(e) => format!("cannot start {}: {e}", binary.display()),
+            SpawnError::NeverBound(message) => message,
+        })
+    };
+    let mut probe = connect().await?;
+    let verdict =
+        tokio::time::timeout(PROBE_TIMEOUT, client_handshake(&mut probe, BRIDGE_COMMIT)).await;
+    if let Ok(Err(HandshakeError::Rejected { daemon })) = verdict {
+        replace_daemon(probe).await.map_err(|e| {
+            let daemon = daemon.map_or_else(|| "older than v8".to_owned(), |v| format!("v{v}"));
+            format!(
+                "the daemon here speaks protocol {daemon}, this teiryod v{PROTOCOL_VERSION}, \
+                 and stopping it failed: {e}"
+            )
+        })?;
+    } else {
+        drop(probe);
+    }
+    connect().await
+}
 
 /// Copy `input` to `socket` and `socket` to `output` until either side
 /// closes.
