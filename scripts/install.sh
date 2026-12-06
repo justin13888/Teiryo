@@ -1,5 +1,5 @@
 #!/bin/sh
-# Install teiryo and teiryod, then restart the daemon.
+# Install or upgrade teiryo and teiryod, then restart the daemon.
 #
 #   curl -fsSL https://raw.githubusercontent.com/justin13888/Teiryo/master/scripts/install.sh | sh
 #   curl -fsSL … | sh -s -- --version 2026.10.29-7e4fed8e9aed --dir ~/bin
@@ -24,10 +24,18 @@
 # leaves it unable to start its daemon. teiryod goes first, so the TUI is never
 # present without it.
 #
-# An open TUI respawns the daemon within a second of losing it, from whichever
-# build that TUI came from, so it races the restart and no outcome of that race
-# is right. The script refuses instead: once before installing, so nothing is
-# replaced, and again before the restart, for a TUI opened in between.
+# Only this user's processes are counted or signalled (`pgrep -u`): on a host
+# where several users run Teiryo, everyone else's daemon is left alone.
+#
+# An open TUI does not stop the upgrade. It respawns the daemon within a second
+# of losing it, from the `teiryod` beside its own executable, which is the one
+# just installed over the old one, so whichever of the TUI and this script
+# starts the new daemon, it is the installed binary, and the wait at the end
+# accepts either. A TUI from another directory would start its own build
+# instead; the wait then fails and says so. Every open TUI still runs the
+# previous build, so the script ends by asking for them to be relaunched; a
+# TUI that does meet a daemon of another protocol version tells the user the
+# same itself.
 #
 # Debug builds are not counted, here or in `mise run uninstall`. A debug TUI
 # (`mise run tui`, `cargo run`) respawns only a debug daemon, which binds
@@ -122,11 +130,6 @@ release_pids() {
     esac
   done
 }
-
-if [ -n "$(release_pids teiryo)" ]; then
-  echo "install: a teiryo TUI is running; quit it and re-run" >&2
-  exit 1
-fi
 
 if $from_source; then
   # A shared --target-dir lets the second build reuse the first's artifacts
@@ -299,14 +302,6 @@ lock="${sock%.sock}.lock"
 # daemon, so a stale one is never taken for it.
 want=$(readlink -f "$daemon")
 
-# Checked again here, not only before installing: a TUI opened since would
-# respawn the daemon this script is about to stop. See the header.
-if [ -n "$(release_pids teiryo)" ]; then
-  echo "install: a teiryo TUI is running; quit it and re-run" >&2
-  echo "install: the binaries are installed, but the old teiryod was left running" >&2
-  exit 1
-fi
-
 # A TUI reaps the daemon it spawns, but a build from before it did would leave
 # one it outlived as a zombie until the TUI itself exited. Zombies answer pgrep
 # but hold no socket, and counting one would stall every stop below on a process
@@ -332,8 +327,8 @@ installed_daemon_running() {
 
 # A daemon outlives the TUI, and the two ship together with no protocol
 # compatibility: left running across an upgrade, the old one keeps the socket
-# and the new TUI dies at the handshake. Signalled by pid, so only the
-# processes counted here are touched.
+# and keeps serving the old code (a new TUI would replace it, but only once one
+# meets it). Signalled by pid, so only the processes counted here are touched.
 pids=$(live_daemon_pids)
 if [ -n "$pids" ]; then
   echo "install: stopping the running teiryod"
@@ -397,6 +392,10 @@ waited=0
 while :; do
   if [ -S "$sock" ] && installed_daemon_running; then
     echo "install: teiryo and teiryod are in $daemon_dir; teiryod is serving $sock"
+    tuis=$(release_pids teiryo | wc -l | tr -d ' ')
+    if [ "$tuis" -gt 0 ]; then
+      echo "install: $tuis open teiryo TUI(s) still run the previous build; quit and relaunch them"
+    fi
     exit 0
   fi
   waited=$((waited + 1))
@@ -408,7 +407,7 @@ done
 
 echo "install: the binaries are installed, but $daemon is not serving $sock" >&2
 if [ -n "$(release_pids teiryo)" ]; then
-  echo "install: a teiryo TUI started meanwhile and is respawning its own daemon — quit it and re-run" >&2
+  echo "install: an open teiryo TUI from another directory is respawning its own daemon — quit it and re-run" >&2
 else
   echo "install: see $log" >&2
 fi
