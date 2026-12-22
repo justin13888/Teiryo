@@ -29,7 +29,7 @@ Teiryō  claude/max-20x · a1b2  4 windows         ● live
  Session — 5 hour   ██████░░░░  62%  ▁▂▄▆█  ⟳ 1h 47m
    ▲ 1.40× pace · ▲ 2.10× now·30m (1.6–2.6) · cap in 48m (37m–1h05m) · afford 0.62× · →140% (120–165%) at reset
  Weekly — all       ███░░░░░░░  38%  ▁▁▂▃▄  ⟳ 3d 04h
-   ▼ 0.79× pace · = 0.90× now·12h (0.7–1.1) · cap in 6d 2h (…) · afford 1.27× · →79% (71–88%) at reset
+   ▼ 0.79× pace · = 0.90× now·12h (0.7–1.1) · ▲ 2.11× last 4h (0.9–3.3) · cap in 6d 2h (…) · afford 1.27× · →79% (71–88%) at reset
 ```
 
 Per row: bar, utilization, inline sparkline and the reset countdown, then a
@@ -81,7 +81,7 @@ Only the daemon can supply this. The TUI fetches 48 hours of series, and the
 reset anchoring a weekly window is routinely days older than that, so there is
 nothing client-side to reconstruct it from.
 
-The five derived fields, and why each is not the others:
+The six derived fields, and why each is not the others:
 
 - **`pace`** — usage over elapsed time, both as fractions of the window. The
   average *since the window opened*, so it answers "how have I been going",
@@ -101,12 +101,21 @@ The five derived fields, and why each is not the others:
 - **`now`** — `estimate_rate`, the same scale over the recent end of the
   series, with how far back it reaches and its 80% interval:
   `2.10× now·30m (1.6–2.6)`. This is the one that moves when the user does,
-  and the one everything below projects from. It is the only field needing
+  and the one `cap in` and `at reset` project from. It is the only field needing
   history, and it stays blank until enough of it exists. The lookback is
   printed because "recent" on a weekly window can be half a day or two, and
   whether that stretch includes a night's sleep changes what the number
   means. It is shed with the interval when the row narrows. See below for
   what it is measured over and how sure it is.
+- **`last 4h`** — `short_rate`, the rate over a fixed four hours, shown only
+  when `now` reaches back at least twice that; in practice, on weekly windows.
+  A weekly `now` can settle on a mostly idle day, and an evening's burst then
+  vanishes into it: one real row read `0.63× now·24h` while the last four hours
+  ran at `2.11×`. The lookback never widens, so in whole percent the interval
+  is wide, `(0.9–3.3)` there, and it is printed as it is. Nothing projects from
+  this field: a few hours' burst is not a forecast of the week. It is cut at
+  the same gaps, falls and resets as `now`. On a narrow row it drops the
+  interval but keeps the `4h`, which is what tells it apart from `now`.
 - **`cap in`** — `project(…).runway`, how long the remaining headroom lasts at
   the recent rate, with the runway at each end of its interval:
   `cap in 48m (37m–1h05m)`, `∞` where the slow end is zero — and

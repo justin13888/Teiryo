@@ -697,6 +697,8 @@ mod tests {
         assert!(!out.contains("→103%"), "{out}");
         // Windows with no history behind them simply omit the field.
         assert_eq!(out.matches("× now").count(), 1, "only one series:\n{out}");
+        // A session's "now" is already short; no second figure beside it.
+        assert!(!out.contains("× last"), "{out}");
     }
 
     #[test]

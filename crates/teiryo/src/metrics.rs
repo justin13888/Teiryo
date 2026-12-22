@@ -428,6 +428,59 @@ fn fit(run: &[(DateTime<Utc>, f64)], quantum: f64, span_secs: f64) -> Option<Rat
     })
 }
 
+/// The newest unbroken stretch of a series: what a recent rate may be
+/// measured over.
+struct NewestStretch {
+    /// Instants and utilizations, oldest first. Never empty.
+    run: Vec<(DateTime<Utc>, f64)>,
+    /// The resolution those readings were reported at.
+    quantum: f64,
+}
+
+/// Cut a series down to its [`NewestStretch`]; [`estimate_rate`] says why
+/// each cut is made. `None` without readings, or when the newest is stale.
+fn newest_stretch(
+    window: &EffectiveWindow,
+    points: &[QuotaSnapshot],
+    max_gap: Duration,
+    now: DateTime<Utc>,
+) -> Option<NewestStretch> {
+    // Sorted and deduplicated, because nothing in the protocol promises an
+    // ordering and a repeated poll is not a second measurement.
+    let mut matching: Vec<&QuotaSnapshot> = points
+        .iter()
+        .filter(|p| p.window == window.window)
+        .filter(|p| p.ts >= window.start && p.ts <= now)
+        .filter(|p| in_same_window(p, window))
+        .filter(|p| p.utilization().is_some())
+        .collect();
+    matching.sort_by_key(|p| p.ts);
+    matching.dedup_by_key(|p| p.ts);
+    let mut run: Vec<(DateTime<Utc>, f64)> = matching
+        .iter()
+        .filter_map(|p| Some((p.ts, p.utilization()?)))
+        .collect();
+
+    let (newest_ts, _) = *run.last()?;
+    if now - newest_ts > max_gap {
+        return None;
+    }
+    // Walk back from the newest while each step is one the series can be read
+    // across: no hole longer than the tolerance, and no fall in usage.
+    let mut first = run.len() - 1;
+    while first > 0 {
+        let (ts, used) = run[first];
+        let (prev_ts, prev_used) = run[first - 1];
+        if ts - prev_ts > max_gap || used < prev_used - FALL_EPSILON {
+            break;
+        }
+        first -= 1;
+    }
+    let quantum = reading_quantum(&matching[first..]);
+    run.drain(..first);
+    Some(NewestStretch { run, quantum })
+}
+
 /// Burn rate over the newest unbroken stretch of the series, with its
 /// 80% interval, on the same scale as [`pace`].
 ///
@@ -493,39 +546,9 @@ pub fn estimate_rate(
         return None;
     }
 
-    // Sorted and deduplicated, because nothing in the protocol promises an
-    // ordering and a repeated poll is not a second measurement.
-    let mut matching: Vec<&QuotaSnapshot> = points
-        .iter()
-        .filter(|p| p.window == window.window)
-        .filter(|p| p.ts >= window.start && p.ts <= now)
-        .filter(|p| in_same_window(p, window))
-        .filter(|p| p.utilization().is_some())
-        .collect();
-    matching.sort_by_key(|p| p.ts);
-    matching.dedup_by_key(|p| p.ts);
-    let run: Vec<(DateTime<Utc>, f64)> = matching
-        .iter()
-        .filter_map(|p| Some((p.ts, p.utilization()?)))
-        .collect();
-
-    let (newest_ts, _) = *run.last()?;
-    if now - newest_ts > max_gap {
-        return None;
-    }
-    // Walk back from the newest while each step is one the series can be read
-    // across: no hole longer than the tolerance, and no fall in usage.
-    let mut first = run.len() - 1;
-    while first > 0 {
-        let (ts, used) = run[first];
-        let (prev_ts, prev_used) = run[first - 1];
-        if ts - prev_ts > max_gap || used < prev_used - FALL_EPSILON {
-            break;
-        }
-        first -= 1;
-    }
-    let stretch = &run[first..];
-    let quantum = reading_quantum(&matching[first..]);
+    let NewestStretch { run, quantum } = newest_stretch(window, points, max_gap, now)?;
+    let stretch = run.as_slice();
+    let (newest_ts, _) = *stretch.last()?;
     let span_secs = span.num_seconds() as f64;
 
     // Widen from a tenth of the window until the interval is readable, the
@@ -554,6 +577,37 @@ pub fn estimate_rate(
             }
         }
     }
+}
+
+/// How far back [`short_rate`] looks: long enough for a few whole-percent
+/// steps of a weekly window, short enough to be one sitting.
+const SHORT_LOOKBACK: Duration = Duration::hours(4);
+
+/// Burn rate over the last [`SHORT_LOOKBACK`] alone, for when `recent` — the
+/// [`estimate_rate`] of the same series — had to reach so much further back
+/// that a burst is averaged away in it.
+///
+/// Never widened, so on a weekly window in whole percent its interval is
+/// wide. That is the trade: it says what the last few hours were like, and
+/// is not what the cap or the at-reset figure are projected from.
+///
+/// `None` unless `recent` covers at least twice the lookback, below which the
+/// two would mostly repeat each other, and wherever [`estimate_rate`] would
+/// refuse the series.
+pub fn short_rate(
+    window: &EffectiveWindow,
+    points: &[QuotaSnapshot],
+    max_gap: Duration,
+    now: DateTime<Utc>,
+    recent: &RateEstimate,
+) -> Option<RateEstimate> {
+    if recent.to - recent.from < SHORT_LOOKBACK * 2 {
+        return None;
+    }
+    let NewestStretch { run, quantum } = newest_stretch(window, points, max_gap, now)?;
+    let floor = run.last()?.0 - SHORT_LOOKBACK;
+    let start = run.partition_point(|(ts, _)| *ts < floor);
+    fit(&run[start..], quantum, window.span().num_seconds() as f64)
 }
 
 /// A range on whatever scale its caller names: a low end, a central value,
@@ -1438,6 +1492,68 @@ mod tests {
         let got = estimate_rate(&weekly, &series, max_gap(), now()).expect("a rate");
         assert_eq!(got.from, now() - Duration::hours(12));
         assert_eq!(as_shown(Some(got.pace)), Some(0.0));
+    }
+
+    /// [`weekly_series`] burning a point every 12 hours, then 1.5 points an
+    /// hour over the last four.
+    fn idle_then_burst() -> (EffectiveWindow, Vec<QuotaSnapshot>) {
+        weekly_series(|minutes| {
+            let hours_in = (2880 - minutes) as f64 / 60.0;
+            let burst = (240 - minutes).max(0) as f64 / 60.0;
+            20.0 + (hours_in / 12.0).floor() + (1.5 * burst).floor()
+        })
+    }
+
+    #[test]
+    fn a_short_rate_shows_the_burst_a_long_lookback_averages_away() {
+        let (weekly, series) = idle_then_burst();
+        let recent = estimate_rate(&weekly, &series, max_gap(), now()).expect("a rate");
+        assert!(recent.to - recent.from >= Duration::hours(12), "{recent:?}");
+        let short = short_rate(&weekly, &series, max_gap(), now(), &recent).expect("a short rate");
+        assert_eq!(short.from, now() - Duration::hours(4));
+        // Seven points over 4 of 168 hours: six of burst, one of the slow
+        // climb landing on the newest reading.
+        assert_eq!(as_shown(Some(short.pace)), Some(2.94));
+        assert!(short.pace > 2.0 * recent.pace, "{short:?} vs {recent:?}");
+        // Wide, and reported anyway.
+        assert!(short.width() > recent.width(), "{short:?} vs {recent:?}");
+    }
+
+    #[test]
+    fn a_short_rate_needs_a_recent_rate_that_reaches_twice_as_far() {
+        let (weekly, series) = idle_then_burst();
+        let since = |hours: i64| -> Option<RateEstimate> {
+            let kept: Vec<QuotaSnapshot> = series
+                .iter()
+                .filter(|p| p.ts >= now() - Duration::hours(hours))
+                .cloned()
+                .collect();
+            let recent = estimate_rate(&weekly, &kept, max_gap(), now()).expect("a rate");
+            short_rate(&weekly, &kept, max_gap(), now(), &recent)
+        };
+        assert!(since(8).is_some(), "exactly twice the lookback is enough");
+        assert_eq!(since(7), None);
+    }
+
+    #[test]
+    fn a_short_rate_is_withheld_from_a_stale_or_broken_series() {
+        let (weekly, series) = idle_then_burst();
+        let recent = estimate_rate(&weekly, &series, max_gap(), now()).expect("a rate");
+        let later = now() + max_gap() + Duration::minutes(1);
+        assert_eq!(
+            short_rate(&weekly, &series, max_gap(), later, &recent),
+            None
+        );
+
+        // A fall two hours ago ends the stretch there, so `now` itself covers
+        // too little for a second, shorter figure to add anything.
+        let (weekly, series) = weekly_series(|minutes| if minutes > 120 { 40.0 } else { 5.0 });
+        let recent = estimate_rate(&weekly, &series, max_gap(), now()).expect("a rate");
+        assert_eq!(recent.from, now() - Duration::hours(2));
+        assert_eq!(
+            short_rate(&weekly, &series, max_gap(), now(), &recent),
+            None
+        );
     }
 
     /// The shrunk case that retired the least-squares fit: a slow weekly

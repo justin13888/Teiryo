@@ -76,6 +76,7 @@ const NUMBERS: &[(&str, &str)] = &[
     ("⟳ 1h 59m", "when the window rolls over"),
     ("1.03× pace", "burn rate since the window opened"),
     ("3.00× now·20m (…)", "rate over a 20m stretch, 80% interval"),
+    ("2.11× last 4h (…)", "a burst that a long now averages away"),
     ("cap in 1h 50m (…)", "headroom left at the recent rate"),
     (
         "afford 0.95×",

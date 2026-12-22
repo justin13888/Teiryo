@@ -488,6 +488,23 @@ fn derived_line(
             Style::default().fg(color),
         ));
     }
+    // Keeps its lookback when the interval is shed: without it this would be a
+    // second, contradictory "now".
+    if let Some(short) =
+        rate.and_then(|rate| metrics::short_rate(window, points, max_gap, now, &rate))
+    {
+        let (glyph, color) = pace_style(short.pace);
+        let value = format!(
+            "{glyph} {:.2}× last {}",
+            short.pace,
+            format_lookback(short.to - short.from)
+        );
+        fields.push((
+            format!("{value} {}", rate_interval(&short)),
+            Some(value),
+            Style::default().fg(color),
+        ));
+    }
     let projection = rate.and_then(|rate| metrics::project(window, &rate, now));
 
     match projection {
@@ -647,7 +664,7 @@ fn pace_span(view: &WindowView, now: DateTime<Utc>) -> Span<'static> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use teiryo_core::domain::{QuotaUnit, QuotaWindow, ResetKind, WindowId, WindowScope};
+    use teiryo_core::domain::{PollId, QuotaUnit, QuotaWindow, ResetKind, WindowId, WindowScope};
     use teiryo_core::rollover::ObservedStart;
     use teiryo_core::{BarStyle, RenderHint};
 
@@ -745,6 +762,50 @@ mod tests {
                 assert!(drawn <= width, "drew {drawn} cells into {width}");
             }
         }
+    }
+
+    /// Two days of a weekly window read every ten minutes: flat, then six
+    /// points over the last four hours.
+    fn burst_after_idle(view: &WindowView, now: DateTime<Utc>) -> Vec<QuotaSnapshot> {
+        (0..=48 * 6)
+            .map(|k| QuotaSnapshot {
+                poll_id: PollId::generate(),
+                ts: now - chrono::Duration::minutes(k * 10),
+                window: view.window.id.clone(),
+                label: view.window.label.clone(),
+                unit: QuotaUnit::Percent,
+                used: 62.0 - (k as f64 / 4.0).ceil().min(6.0),
+                limit: Some(100.0),
+                reset_at: view.window.reset_at,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_weekly_row_reports_the_last_hours_beside_a_long_now() {
+        let now = Utc::now();
+        let view = view("Weekly");
+        let points = burst_after_idle(&view, now);
+        let at = |width| text(&derived_line(&view, &points, 600, width, now).expect("a line"));
+
+        // Six points over 4 of 168 hours.
+        let wide = at(200);
+        assert!(wide.contains("× now·"), "{wide}");
+        assert!(wide.contains("▲ 2.52× last 4h ("), "{wide}");
+        assert!(wide.contains("at reset"), "{wide}");
+
+        // Some width has room for the value and not the interval; at every
+        // width the field that survives still names its lookback.
+        let mut shortened = false;
+        for width in 20..200 {
+            let line = at(width);
+            assert!(cells(&line) <= width, "{width}: {line}");
+            if line.contains("2.52×") {
+                assert!(line.contains("2.52× last 4h"), "{width}: {line}");
+                shortened |= !line.contains("last 4h (");
+            }
+        }
+        assert!(shortened, "never dropped the interval alone");
     }
 
     fn text(line: &Line<'_>) -> String {
