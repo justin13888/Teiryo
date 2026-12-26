@@ -9,6 +9,8 @@ teiryod account label ACCOUNT NAME   # the label starts out as the email
 teiryod account rm ACCOUNT           # delete the login, keep the history
 ```
 
+`account rm` deletes teiryo's copy of the login but does not end the session at Anthropic; do that in your Claude account settings if the login may have leaked.
+
 `ACCOUNT` is an id or a label. A running daemon notices each change within about 30 seconds. For a remote daemon, run these on its host.
 
 ## Signing in
@@ -32,7 +34,7 @@ curl -fsSL https://raw.githubusercontent.com/justin13888/Teiryo/master/scripts/i
 sudo loginctl enable-linger "$(id -un)"   # also from boot and after logout
 ```
 
-Stop it with `systemctl --user stop teiryod`. If a client stops the daemon instead, it is back within 30 seconds.
+Stop it with `systemctl --user stop teiryod`. If a client stops the daemon instead, it is back within 30 seconds. If an open TUI started the daemon before the service did, the service waits for that one to end: quit `teiryo` and run `pkill -x -u "$USER" teiryod`.
 
 ## Importing history
 
@@ -57,11 +59,14 @@ This copies no login. Then, with teiryod stopped:
 ```bash
 teiryod account import ~/teiryo-export/USER --dry-run
 teiryod account import ~/teiryo-export/USER
+systemctl --user start teiryod   # if it is a service; otherwise open teiryo
 ```
 
 - The order does not matter: an account can be imported before or after it is added.
 - Importing works on a copy, and importing again adds only what is missing.
 - If `identity.json` has no ids (that user had logged out), pass `--into claude:NAME` to import under a made-up id, and `teiryod account merge claude:NAME ACCOUNT` once the account is known.
+- `merge` cannot be undone. Copy `teiryo.db*` from `~/.local/share/teiryo` first if you are not sure of the account.
+- Older versions recorded every login as one account. If a user's Claude Code was ever switched to another account, its history mixes both, and importing cannot tell them apart.
 - An account with a history and no login is **archived**: shown last, with its last readings, and never polled.
 
 ## Upgrading from a version that read `~/.claude`
@@ -72,4 +77,5 @@ Those versions recorded everything as the account `claude:default`. After upgrad
 teiryod account add
 systemctl --user stop teiryod 2>/dev/null || pkill -x -u "$USER" teiryod   # after quitting teiryo
 teiryod account merge claude:default ACCOUNT
+systemctl --user start teiryod   # if it is a service; otherwise open teiryo
 ```

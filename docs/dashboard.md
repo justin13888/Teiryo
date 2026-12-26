@@ -13,7 +13,7 @@ Two defects drove it:
   "am I about to be blocked, and by which limit?" is answerable at a glance.
   Worse, the raw `used` series falls diagonally through each reset, drawing a
   descent that never happened.
-- `claude:default` is a constant. The credentials file behind it can be
+- `claude:default` was a constant. The credentials file behind it could be
   replaced by a different login — different account, different org, different
   rate-limit tier — with no signal, silently splicing two accounts' quota into
   one series.
