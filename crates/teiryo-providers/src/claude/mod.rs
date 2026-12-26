@@ -9,6 +9,7 @@
 mod credentials;
 mod parser;
 mod refresh;
+pub mod store;
 
 use std::collections::HashMap;
 use std::path::PathBuf;

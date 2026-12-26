@@ -171,7 +171,7 @@ pub(crate) fn store_renewed(
 
 /// Replace `path` with `contents`, readable by its owner alone, without a
 /// moment in which it is missing or partly written.
-fn write_atomically(path: &Path, contents: &[u8]) -> io::Result<()> {
+pub(crate) fn write_atomically(path: &Path, contents: &[u8]) -> io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
 
