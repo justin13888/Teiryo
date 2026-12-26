@@ -200,7 +200,7 @@ fn set_config(daemon: &Daemon, edit: &ConfigEdit) -> Response {
 /// `poll_id` echoes the newest already-published poll id, so the client can
 /// `AwaitUpdate { since: poll_id }` and receive exactly the polls this
 /// request caused (or anything newer).
-fn poll_now(daemon: &Daemon, provider: &str, account: Option<&AccountId>) -> Response {
+pub(crate) fn poll_now(daemon: &Daemon, provider: &str, account: Option<&AccountId>) -> Response {
     let st = daemon.state.borrow();
     let targets: Vec<_> = st
         .pollers

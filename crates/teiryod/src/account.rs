@@ -242,6 +242,14 @@ async fn run(command: Command) -> anyhow::Result<String> {
                 .map(|name| resolve(&name, &known(store, &storage)?))
                 .transpose()?
                 .map(|account| account.id);
+            if let Some(id) = &expected {
+                if Identity::from_account_id(id).is_none() {
+                    bail!(
+                        "{id} is a history without a known account, so no sign-in can match \
+                         it; add the account without --account, then merge the history into it"
+                    );
+                }
+            }
             let done = adapter
                 .sign_in(SignIn {
                     program: None,
@@ -282,7 +290,8 @@ async fn run(command: Command) -> anyhow::Result<String> {
             // Known by its label from here on, as an account with a history.
             storage.upsert_account(&account)?;
             Ok(format!(
-                "Deleted the login of {}. Its history stays",
+                "Deleted teiryo's copy of the login of {}; Anthropic was not told to end it. \
+                 Its history stays",
                 account.label
             ))
         }
@@ -300,7 +309,7 @@ async fn run(command: Command) -> anyhow::Result<String> {
                     store.set_label(&into.id, &into.label).await?;
                 }
             }
-            Ok(imported(&done, &into, dry_run))
+            Ok(imported(&done, &into, dry_run) + if dry_run { "" } else { START_AGAIN })
         }
         Command::Merge { from, into } => {
             let known = known(store, &storage)?;
@@ -314,7 +323,7 @@ async fn run(command: Command) -> anyhow::Result<String> {
             }
             let done = storage.merge_account(&from.id, &into)?;
             Ok(format!(
-                "Moved {} from {} to {}\n  {}",
+                "Moved {} from {} to {}\n  {}{START_AGAIN}",
                 describe(&done.extent),
                 from.label,
                 into.label,
@@ -323,6 +332,10 @@ async fn run(command: Command) -> anyhow::Result<String> {
         }
     }
 }
+
+/// Said after a command that needed the daemon stopped.
+const START_AGAIN: &str = "\nteiryod is still stopped: open teiryo, or run \
+                           `systemctl --user start teiryod` if it is a service";
 
 /// Take the daemon's instance lock, so that none runs or starts meanwhile.
 fn daemon_stopped(socket: &Path) -> anyhow::Result<std::fs::File> {
@@ -447,8 +460,8 @@ fn import(
 fn imported(done: &Transfer, into: &Account, dry_run: bool) -> String {
     let already = done.extent.polls - done.added;
     let verb = match (dry_run, done.added) {
+        (_, 0) => "Already had",
         (true, _) => "Would import",
-        (false, 0) => "Already had",
         (false, _) => "Imported",
     };
     let mut out = format!(
@@ -458,7 +471,7 @@ fn imported(done: &Transfer, into: &Account, dry_run: bool) -> String {
         into.id
     );
     if already > 0 && done.added > 0 {
-        let _ = write!(out, "\n  {already} of these polls were here already");
+        let _ = write!(out, "\n  {already} of these polls are here already");
     }
     out
 }

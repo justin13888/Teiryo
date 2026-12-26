@@ -1979,6 +1979,13 @@ mod tests {
             let a = health[0].accounts.iter().find(|h| h.account.0 == "a");
             assert_eq!(a.unwrap().consecutive_failures, 0);
 
+            // Asking for a poll of it says why there is none.
+            let refusal = crate::server::poll_now(&daemon, "roster", Some(&AccountId::from("a")));
+            assert!(
+                matches!(&refusal, teiryo_core::Response::Err(_, why) if why.contains("archived")),
+                "{refusal:?}"
+            );
+
             // Renamed by `teiryod account label`, which writes the database.
             let renamed = Account {
                 label: "old".into(),

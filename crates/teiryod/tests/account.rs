@@ -269,6 +269,9 @@ fn histories_are_imported_and_a_sign_in_goes_on_from_its_own() {
     assert!(out.contains(&id_of(HOME_UUID)), "{out}");
     let out = scratch.ok(&["import", home_arg]);
     assert!(out.starts_with("Already had 3 polls"), "{out}");
+    assert!(out.contains("teiryod is still stopped"), "{out}");
+    let out = scratch.ok(&["import", home_arg, "--dry-run"]);
+    assert!(out.starts_with("Already had 3 polls"), "{out}");
     scratch.ok(&["import", work.to_str().unwrap(), "--label", "work"]);
     assert_eq!(
         files.map(|f| std::fs::read(home.join(f)).unwrap()),
@@ -377,6 +380,10 @@ fn a_removed_account_keeps_its_name_and_can_then_be_merged() {
     let store = scratch.data().join("accounts/claude");
     let mode = std::fs::metadata(&store).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o700);
+
+    // No stand-in browser is needed: it is refused before one opens.
+    let err = scratch.refused(&["add", "--account", "claude:old"]);
+    assert!(err.contains("no sign-in can match"), "{err}");
 
     scratch.ok(&["label", "work", "office"]);
     assert!(scratch
