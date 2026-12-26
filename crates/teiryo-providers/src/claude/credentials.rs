@@ -83,7 +83,7 @@ pub(crate) fn load(path: &Path) -> Result<ClaudeCredentials, AuthError> {
 }
 
 /// Parse the credentials JSON; `origin` names where it came from in errors.
-fn parse(bytes: &[u8], origin: &str) -> Result<ClaudeCredentials, AuthError> {
+pub(crate) fn parse(bytes: &[u8], origin: &str) -> Result<ClaudeCredentials, AuthError> {
     let file: CredentialsFile = serde_json::from_slice(bytes)
         .map_err(|e| AuthError::Store(format!("parsing {origin}: {e}")))?;
     let oauth = file
@@ -231,13 +231,31 @@ pub(crate) enum KeychainRead {
 
 /// Read Claude Code's credentials from the macOS Keychain.
 pub(crate) async fn load_keychain() -> Result<ClaudeCredentials, AuthError> {
-    let read = run_reader(
+    interpret(read_keychain(KEYCHAIN_SERVICE).await)
+}
+
+async fn read_keychain(service: &str) -> KeychainRead {
+    run_reader(
         Path::new(SECURITY),
-        &["find-generic-password", "-s", KEYCHAIN_SERVICE, "-w"],
+        &["find-generic-password", "-s", service, "-w"],
+        KEYCHAIN_TIMEOUT,
+    )
+    .await
+}
+
+/// Read the item `service` and delete it: its login is about to be teiryo's.
+pub(crate) async fn take_from_keychain(service: &str) -> Result<SecretString, AuthError> {
+    let secret = secret_of(read_keychain(service).await, service)?;
+    let deleted = run_reader(
+        Path::new(SECURITY),
+        &["delete-generic-password", "-s", service],
         KEYCHAIN_TIMEOUT,
     )
     .await;
-    interpret(read)
+    if let Err(e) = secret_of(deleted, service) {
+        tracing::warn!(service, error = %e, "could not delete the sign-in's Keychain item");
+    }
+    Ok(secret)
 }
 
 /// Run `program` with `args` and classify the outcome: everything about a
@@ -281,9 +299,16 @@ pub(crate) async fn run_reader(program: &Path, args: &[&str], timeout: Duration)
 
 /// Map one reader outcome to credentials, or to the error the daemon reports.
 pub(crate) fn interpret(read: KeychainRead) -> Result<ClaudeCredentials, AuthError> {
+    let secret = secret_of(read, KEYCHAIN_SERVICE)?;
     let origin = format!("the Keychain item \"{KEYCHAIN_SERVICE}\"");
+    parse(secret.expose_secret().trim().as_bytes(), &origin)
+}
+
+/// What a run of [`SECURITY`] on the item `service` printed, or why it failed.
+fn secret_of(read: KeychainRead, service: &str) -> Result<SecretString, AuthError> {
+    let origin = format!("the Keychain item \"{service}\"");
     match read {
-        KeychainRead::Found(secret) => parse(secret.expose_secret().trim().as_bytes(), &origin),
+        KeychainRead::Found(secret) => Ok(secret),
         KeychainRead::Exited {
             code: Some(ITEM_NOT_FOUND),
             ..

@@ -7,6 +7,7 @@
 //! hard-blocks new prompts.
 
 mod credentials;
+pub mod login;
 mod parser;
 pub mod profile;
 mod refresh;
