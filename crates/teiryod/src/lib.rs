@@ -1,6 +1,7 @@
 //! Daemon internals, exposed as a library so integration tests can drive the
 //! server without exec'ing the binary. `main.rs` is a thin wrapper.
 
+pub mod account;
 pub mod bridge;
 pub mod config;
 pub mod paths;
@@ -41,31 +42,13 @@ pub async fn run(
         // accounts and no poll task, so enabling it later could not take
         // effect without a daemon restart. Polling — not discovery — is what
         // `enabled` gates, in the poll task itself.
-        let accounts = match adapter.discover_accounts().await {
-            Ok(accounts) => accounts,
-            Err(e) => {
-                tracing::warn!(provider, error = %e, "account discovery failed");
-                daemon
-                    .state
-                    .borrow_mut()
-                    .discovery_errors
-                    .insert(provider.clone(), e.to_string());
-                // A login that appears later must still be picked up.
-                scheduler::spawn_rediscovery(&daemon, adapter);
-                continue;
-            }
-        };
-        if accounts.is_empty() {
-            tracing::info!(provider, "no accounts discovered");
-            scheduler::spawn_rediscovery(&daemon, adapter);
-            continue;
-        }
         if !daemon.state.borrow().config.provider_enabled(&provider) {
             tracing::info!(provider, "provider disabled in config; not polling");
         }
-        for account in accounts {
-            scheduler::start_account(&daemon, &adapter, account);
-        }
+        let found = adapter.discover_accounts().await;
+        scheduler::reconcile(&daemon, &adapter, found);
+        // Accounts added or removed later must be picked up too.
+        scheduler::spawn_rediscovery(&daemon, adapter);
     }
 
     tokio::task::spawn_local(watch::watch_config(daemon.clone(), config_path, applied));

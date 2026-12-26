@@ -188,6 +188,7 @@ mod tests {
                 interval_secs: 60,
                 next_poll_at: None,
             },
+            login_ends_at: None,
         }]);
         app.activity = vec![event(false), event(true)];
         app.health = vec![ProviderHealth {
@@ -386,6 +387,95 @@ mod tests {
         assert!(!frame.contains("next ~"), "{frame}");
     }
 
+    /// A second account beside the fixture's, with no login and its last
+    /// reading, a full window, long ago.
+    fn with_archived() -> App {
+        let mut app = populated();
+        let mut old = app.statuses[0].clone();
+        old.account.id = AccountId::from("claude:0000:1111");
+        old.account.label = "retired".into();
+        old.windows = vec![view("weekly", 100.0, None)];
+        old.last_success = Some(Utc::now() - Duration::days(40));
+        old.schedule = teiryo_core::PollSchedule::Archived;
+        let mut statuses = app.statuses.clone();
+        statuses.push(old);
+        app.set_statuses(statuses);
+        app
+    }
+
+    #[test]
+    fn an_archived_account_shows_its_last_reading_and_stays_out_of_the_header() {
+        let mut app = with_archived();
+        let frame = rendered(&mut app, 120, 40);
+        let date = (Utc::now() - Duration::days(40))
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%d");
+        assert!(
+            frame.contains(&format!("claude/retired  archived · last reading {date}")),
+            "{frame}"
+        );
+        let header: String = frame.lines().take(4).collect();
+        assert!(!header.contains("retired"), "{frame}");
+        assert!(
+            header.contains("97%") && !header.contains("100%"),
+            "{frame}"
+        );
+        assert!(header.contains("3 windows"), "{frame}");
+        // Its row carries the reading and nothing measured from the clock.
+        let row = frame.lines().find(|l| l.contains("100%")).unwrap();
+        assert!(!row.contains('⟳'), "{row}");
+    }
+
+    #[test]
+    fn accounts_go_by_their_labels_in_activity_and_health() {
+        let mut app = with_archived();
+        app.activity[0].account = AccountId::from("claude:0000:1111");
+        app.health[0].accounts.push(AccountHealth {
+            account: AccountId::from("claude:0000:1111"),
+            consecutive_failures: 0,
+            last_error: None,
+            last_poll_ts: None,
+            schedule: teiryo_core::PollSchedule::Archived,
+        });
+        for tab in [DetailTab::Activity, DetailTab::Health] {
+            app.detail = tab;
+            let frame = rendered(&mut app, 160, 60);
+            assert!(!frame.contains("claude:0000:1111"), "{frame}");
+            // Once in the account list, once in the pane.
+            assert!(frame.matches("retired").count() >= 2, "{frame}");
+        }
+    }
+
+    #[test]
+    fn a_login_about_to_end_is_warned_about_a_week_ahead() {
+        let mut app = populated();
+        let mut frame_with = |ends: Duration| {
+            app.statuses[0].login_ends_at = Some(Utc::now() + ends);
+            rendered(&mut app, 140, 30)
+        };
+        assert!(!frame_with(Duration::days(8)).contains("login end"));
+        let soon = frame_with(Duration::days(3));
+        assert!(
+            soon.contains("login ends in") && soon.contains("teiryod account add"),
+            "{soon}"
+        );
+        assert!(frame_with(-Duration::hours(1)).contains("login ended"));
+    }
+
+    /// Only archived accounts left: the header says why nothing is polled.
+    #[test]
+    fn with_archived_accounts_only_the_header_names_the_missing_login() {
+        let mut app = with_archived();
+        let archived = app.statuses.pop().unwrap();
+        app.set_statuses(vec![archived]);
+        app.health[0].discovery_error = Some("no Claude account yet".into());
+        let frame = rendered(&mut app, 120, 30);
+        assert!(frame.contains("no Claude account yet"), "{frame}");
+        assert!(frame.contains("claude/retired"), "{frame}");
+        app.health.clear();
+        assert!(rendered(&mut app, 120, 30).contains("archived accounts only"));
+    }
+
     /// A trend pane wide enough that the four rules land in distinct columns.
     const TREND_FRAME: (u16, u16) = (100, 40);
 
@@ -497,6 +587,7 @@ mod tests {
                 interval_secs: 60,
                 next_poll_at: None,
             },
+            login_ends_at: None,
         }]);
         assert!(rendered(&mut app, 100, 40).contains("no quota data yet"));
 

@@ -1,21 +1,17 @@
-//! Claude Code local credential discovery, and writing a renewed login back.
+//! Reading a login in the layout Claude Code writes, and writing a renewed one
+//! back.
 //!
-//! Claude Code keeps its OAuth tokens in one of two places, as the same
-//! `{"claudeAiOauth": {...}}` JSON either way:
-//!
-//! - `~/.claude/.credentials.json` — on Linux, and on macOS when that file
-//!   exists;
-//! - the macOS login Keychain, generic password `Claude Code-credentials` —
-//!   where Claude Code keeps them on macOS by default.
+//! The layout is `{"claudeAiOauth": {...}}`. Teiryo's own store
+//! ([`super::store`]) keeps it, and a sign-in ([`super::login`]) produces it:
+//! as a file on Linux, and on macOS normally as a login Keychain item.
 //!
 //! The Keychain is read through `/usr/bin/security` rather than the Security
 //! framework. Claude Code writes the item with that same tool, which leaves it
 //! on the item's access list, so the read is prompt-free; a read made by
-//! `teiryod` itself would not be on that list and would raise an access
-//! prompt, which `Authenticator::credential_for` forbids.
+//! `teiryod` itself would raise an access prompt.
 
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -34,10 +30,18 @@ pub(crate) struct ClaudeCredentials {
     pub refresh_token: Option<SecretString>,
 }
 
+/// How long before its expiry an access token already counts as expired, so
+/// that one is not sent only to run out on the way.
+const EXPIRY_MARGIN_MS: i64 = 60_000;
+
+fn expired(expires_at_ms: i64) -> bool {
+    chrono::Utc::now().timestamp_millis() >= expires_at_ms.saturating_sub(EXPIRY_MARGIN_MS)
+}
+
 impl ClaudeCredentials {
-    /// Whether the access token is past its recorded expiry.
+    /// Whether the access token is at, or about to reach, its expiry.
     pub fn is_expired(&self) -> bool {
-        chrono::Utc::now().timestamp_millis() >= self.expires_at_ms
+        expired(self.expires_at_ms)
     }
 }
 
@@ -59,20 +63,12 @@ struct OauthSection {
     refresh_token: Option<String>,
 }
 
-/// Default credentials path: `~/.claude/.credentials.json`.
-pub(crate) fn default_path() -> PathBuf {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_default();
-    home.join(".claude").join(".credentials.json")
-}
-
-/// Load and parse the Claude Code credentials file.
+/// Load and parse the login at `path`.
 pub(crate) fn load(path: &Path) -> Result<ClaudeCredentials, AuthError> {
     let bytes = std::fs::read(path).map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
             AuthError::NotLoggedIn(format!(
-                "no Claude Code credentials at {}; run `claude` and log in",
+                "no login at {}; run `teiryod account add`",
                 path.display()
             ))
         } else {
@@ -83,7 +79,7 @@ pub(crate) fn load(path: &Path) -> Result<ClaudeCredentials, AuthError> {
 }
 
 /// Parse the credentials JSON; `origin` names where it came from in errors.
-fn parse(bytes: &[u8], origin: &str) -> Result<ClaudeCredentials, AuthError> {
+pub(crate) fn parse(bytes: &[u8], origin: &str) -> Result<ClaudeCredentials, AuthError> {
     let file: CredentialsFile = serde_json::from_slice(bytes)
         .map_err(|e| AuthError::Store(format!("parsing {origin}: {e}")))?;
     let oauth = file
@@ -114,6 +110,16 @@ pub(crate) struct Renewed {
     pub refresh_token: Option<SecretString>,
     /// When the new access token expires, unix epoch milliseconds.
     pub expires_at_ms: i64,
+    /// When the login itself ends, if the server said; unix epoch
+    /// milliseconds.
+    pub login_ends_at_ms: Option<i64>,
+}
+
+impl Renewed {
+    /// Whether the new access token is itself at its expiry by now.
+    pub fn is_expired(&self) -> bool {
+        expired(self.expires_at_ms)
+    }
 }
 
 /// What [`store_renewed`] did.
@@ -121,20 +127,18 @@ pub(crate) enum Stored {
     /// The file now holds the renewed pair.
     Written,
     /// The file's refresh token was no longer the one the renewal spent:
-    /// something else (Claude Code) rotated it meanwhile, and its pair was
-    /// left in place.
+    /// the login was replaced meanwhile, and the new one was left in place.
     Superseded,
 }
 
-/// Write `renewed` into the credentials file at `path`, provided the file
+/// Write `renewed` into the login at `path`, provided the file
 /// still holds `spent` — the refresh token the renewal used.
 ///
-/// Only `claudeAiOauth.{accessToken, refreshToken, expiresAt}` change; every
-/// other field, inside the section or beside it, is written back as read,
-/// because the file is Claude Code's and teiryo knows only some of it. The
-/// write is atomic — a private temporary file in the same directory, synced,
-/// then renamed over the original — so Claude Code never reads half a file,
-/// and a crash leaves either the old login or the new one.
+/// Only the token fields and their dates change; every other field, inside the
+/// section or beside it, is written back as read, because teiryo knows only
+/// some of what Claude Code puts there. The write is atomic — a private
+/// temporary file in the same directory, synced, then renamed over the
+/// original — so a crash leaves either the old login or the new one.
 pub(crate) fn store_renewed(
     path: &Path,
     renewed: &Renewed,
@@ -163,6 +167,9 @@ pub(crate) fn store_renewed(
         oauth.insert("refreshToken".into(), refresh.expose_secret().into());
     }
     oauth.insert("expiresAt".into(), renewed.expires_at_ms.into());
+    if let Some(ends) = renewed.login_ends_at_ms {
+        oauth.insert("refreshTokenExpiresAt".into(), ends.into());
+    }
     let out = serde_json::to_vec(&doc)
         .map_err(|e| AuthError::Store(format!("serializing {origin}: {e}")))?;
     write_atomically(path, &out).map_err(|e| AuthError::Store(format!("writing {origin}: {e}")))?;
@@ -171,7 +178,7 @@ pub(crate) fn store_renewed(
 
 /// Replace `path` with `contents`, readable by its owner alone, without a
 /// moment in which it is missing or partly written.
-fn write_atomically(path: &Path, contents: &[u8]) -> io::Result<()> {
+pub(crate) fn write_atomically(path: &Path, contents: &[u8]) -> io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
 
@@ -229,15 +236,28 @@ pub(crate) enum KeychainRead {
     Spawn(io::Error),
 }
 
-/// Read Claude Code's credentials from the macOS Keychain.
-pub(crate) async fn load_keychain() -> Result<ClaudeCredentials, AuthError> {
-    let read = run_reader(
+async fn read_keychain(service: &str) -> KeychainRead {
+    run_reader(
         Path::new(SECURITY),
-        &["find-generic-password", "-s", KEYCHAIN_SERVICE, "-w"],
+        &["find-generic-password", "-s", service, "-w"],
+        KEYCHAIN_TIMEOUT,
+    )
+    .await
+}
+
+/// Read the item `service` and delete it: its login is about to be teiryo's.
+pub(crate) async fn take_from_keychain(service: &str) -> Result<SecretString, AuthError> {
+    let secret = secret_of(read_keychain(service).await, service)?;
+    let deleted = run_reader(
+        Path::new(SECURITY),
+        &["delete-generic-password", "-s", service],
         KEYCHAIN_TIMEOUT,
     )
     .await;
-    interpret(read)
+    if let Err(e) = secret_of(deleted, service) {
+        tracing::warn!(service, error = %e, "could not delete the sign-in's Keychain item");
+    }
+    Ok(secret)
 }
 
 /// Run `program` with `args` and classify the outcome: everything about a
@@ -279,16 +299,16 @@ pub(crate) async fn run_reader(program: &Path, args: &[&str], timeout: Duration)
     }
 }
 
-/// Map one reader outcome to credentials, or to the error the daemon reports.
-pub(crate) fn interpret(read: KeychainRead) -> Result<ClaudeCredentials, AuthError> {
-    let origin = format!("the Keychain item \"{KEYCHAIN_SERVICE}\"");
+/// What a run of [`SECURITY`] on the item `service` printed, or why it failed.
+fn secret_of(read: KeychainRead, service: &str) -> Result<SecretString, AuthError> {
+    let origin = format!("the Keychain item \"{service}\"");
     match read {
-        KeychainRead::Found(secret) => parse(secret.expose_secret().trim().as_bytes(), &origin),
+        KeychainRead::Found(secret) => Ok(secret),
         KeychainRead::Exited {
             code: Some(ITEM_NOT_FOUND),
             ..
         } => Err(AuthError::NotLoggedIn(format!(
-            "no Claude Code login in the macOS Keychain ({origin}); run `claude` and log in"
+            "the sign-in left no login in the macOS Keychain ({origin})"
         ))),
         KeychainRead::Exited { code, stderr } => {
             let status = code.map_or_else(|| "a signal".to_owned(), |c| format!("status {c}"));
@@ -310,6 +330,8 @@ pub(crate) fn interpret(read: KeychainRead) -> Result<ClaudeCredentials, AuthErr
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
     fn write_creds(dir: &tempfile::TempDir, contents: &str) -> PathBuf {
@@ -320,11 +342,15 @@ mod tests {
 
     /// `unwrap_err` needs `Ok: Debug`, which `ClaudeCredentials` deliberately
     /// lacks — extract the error without formatting the credentials.
-    fn expect_err(result: Result<ClaudeCredentials, AuthError>) -> AuthError {
+    fn expect_err<T>(result: Result<T, AuthError>) -> AuthError {
         match result {
             Ok(_) => panic!("expected an error, got credentials"),
             Err(e) => e,
         }
+    }
+
+    fn secret(read: KeychainRead) -> Result<SecretString, AuthError> {
+        secret_of(read, KEYCHAIN_SERVICE)
     }
 
     const VALID: &str = r#"{"claudeAiOauth":{"accessToken":"fake-token-for-test","refreshToken":"fake-refresh","expiresAt":99999999999999,"scopes":["user:inference"],"subscriptionType":"max"}}"#;
@@ -348,9 +374,14 @@ mod tests {
         assert!(load(&path).unwrap().is_expired());
     }
 
-    /// On every platform, macOS included: a missing file is a missing login,
-    /// not a refusal to look. Whether to try the Keychain instead is the
-    /// adapter's decision, not this function's.
+    /// A token about to run out would expire on its way to the provider.
+    #[test]
+    fn a_token_within_a_minute_of_its_expiry_counts_as_expired() {
+        let now = chrono::Utc::now().timestamp_millis();
+        assert!(expired(now + 50_000));
+        assert!(!expired(now + 70_000));
+    }
+
     #[test]
     fn missing_file_is_not_logged_in() {
         let dir = tempfile::tempdir().unwrap();
@@ -379,28 +410,30 @@ mod tests {
     #[test]
     fn keychain_password_parses_like_the_file() {
         let read = KeychainRead::Found(SecretString::from(format!("{VALID}\n")));
-        let creds = interpret(read).unwrap_or_else(|e| panic!("{e}"));
+        let secret = secret(read).unwrap_or_else(|e| panic!("{e}"));
+        let creds =
+            parse(secret.expose_secret().as_bytes(), "the item").unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(creds.access_token.expose_secret(), "fake-token-for-test");
         assert!(!creds.is_expired());
     }
 
     #[test]
     fn missing_keychain_item_is_not_logged_in() {
-        let err = expect_err(interpret(KeychainRead::Exited {
+        let err = expect_err(secret(KeychainRead::Exited {
             code: Some(ITEM_NOT_FOUND),
             stderr: "security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain.".into(),
         }));
         let AuthError::NotLoggedIn(message) = err else {
             panic!("item-not-found is a missing login, got {err:?}");
         };
-        assert!(message.contains("run `claude` and log in"), "{message}");
+        assert!(message.contains("left no login"), "{message}");
     }
 
     /// The falsifier for the test above: only status 44 means "no login", so
     /// any other failure is a store error that keeps `security`'s own reason.
     #[test]
     fn other_security_failures_are_store_errors_with_the_reason() {
-        let err = expect_err(interpret(KeychainRead::Exited {
+        let err = expect_err(secret(KeychainRead::Exited {
             code: Some(51),
             stderr: "security: user interaction is not allowed.\n".into(),
         }));
@@ -416,19 +449,12 @@ mod tests {
 
     #[test]
     fn a_timed_out_read_names_the_prompt() {
-        let err = expect_err(interpret(KeychainRead::TimedOut));
+        let err = expect_err(secret(KeychainRead::TimedOut));
         let AuthError::Store(message) = err else {
             panic!("got {err:?}");
         };
         assert!(message.contains("timed out"), "{message}");
         assert!(message.contains("allow"), "{message}");
-    }
-
-    #[test]
-    fn a_keychain_item_without_a_token_is_not_logged_in() {
-        let read = KeychainRead::Found(SecretString::from(r#"{"claudeAiOauth":{}}"#.to_owned()));
-        let err = expect_err(interpret(read));
-        assert!(matches!(err, AuthError::NotLoggedIn(_)), "got {err:?}");
     }
 
     #[tokio::test]
@@ -473,23 +499,6 @@ mod tests {
         .await;
         assert!(matches!(read, KeychainRead::TimedOut));
         assert!(started.elapsed() < Duration::from_secs(5));
-    }
-
-    /// The real Keychain, on a Mac with Claude Code logged in. Ignored because
-    /// CI has neither; run it by hand with `--ignored --nocapture`. Prints the
-    /// expiry only, never anything read from the item.
-    #[cfg(target_os = "macos")]
-    #[tokio::test]
-    #[ignore = "reads the real login Keychain"]
-    async fn reads_the_real_keychain() {
-        match load_keychain().await {
-            Ok(creds) => {
-                let minutes =
-                    (creds.expires_at_ms - chrono::Utc::now().timestamp_millis()) / 60_000;
-                println!("ok, expires in {minutes} min");
-            }
-            Err(e) => panic!("{e}"),
-        }
     }
 
     #[tokio::test]

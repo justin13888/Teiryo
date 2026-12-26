@@ -314,9 +314,11 @@ async fn drive(
                 NetEvent::Config(state) => {
                     app.disconnected = false;
                     app.config = Some(*state);
-                    // Cadences just changed, and `Status` is what carries them.
+                    // Cadences or the accounts themselves just changed, and
+                    // `Status` is what carries them.
                     refresh_status(command, app).await;
                     refresh_recent(command, app).await;
+                    reload_detail(command, app).await;
                 }
                 NetEvent::Disconnected(message) => {
                     app.connection_lost();
@@ -385,9 +387,9 @@ async fn refresh_status(command: &mut Client, app: &mut App) {
         other => return note_unexpected(app, other),
     }
     // An empty dashboard needs a reason. `Status` cannot carry one — a
-    // provider whose discovery failed has no accounts to report on — so ask
-    // for the provider rollup, which can.
-    if app.statuses.is_empty() {
+    // provider whose discovery failed has no accounts to report on, or only
+    // archived ones — so ask for the provider rollup, which can.
+    if app.live().next().is_none() {
         match command.request(&Request::Providers).await {
             Ok(Response::Providers(health)) => app.health = health,
             other => note_unexpected(app, other),

@@ -18,6 +18,8 @@ libc = "0.2"
 notify.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# The copy a history is imported from.
+tempfile = "3"
 # `io-std`: `teiryod bridge` relays its own stdin and stdout.
 tokio = { workspace = true, features = ["io-std"] }
 tokio-util.workspace = true

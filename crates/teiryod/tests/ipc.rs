@@ -1180,8 +1180,8 @@ fn an_unusable_credential_is_reported_as_a_pause_with_its_reason() {
     });
 }
 
-/// An adapter with no local login: discovery fails, as Claude's did on macOS
-/// before it read the Keychain.
+/// An adapter with no login: discovery fails, as Claude's does before the first
+/// `teiryod account add`.
 struct NoLoginAdapter;
 
 #[async_trait]
@@ -1440,7 +1440,8 @@ fn a_login_after_startup_is_discovered_and_polled() {
             other => panic!("expected Providers, got {other:?}"),
         }
 
-        // Once found, discovery stops: the account's poll task owns it now.
+        // Found on the second discovery. More follow, but not within the time
+        // this takes, and finding the same account again starts nothing.
         assert_eq!(
             adapter
                 .discoveries

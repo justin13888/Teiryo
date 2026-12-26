@@ -1,0 +1,418 @@
+//! `teiryod account`, run as the built binary against a stand-in `claude` and
+//! a stand-in provider, with every directory in a scratch one.
+//!
+//! Not on macOS, where the socket and its lock are in a directory no
+//! environment variable moves: these tests would take the real daemon's lock.
+#![cfg(not(target_os = "macos"))]
+
+use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use teiryo_core::{
+    Account, AccountId, PollEvent, PollId, PollOutcome, PollTrigger, QuotaUnit, QuotaWindow,
+    ResetKind, Storage, WindowId, WindowScope,
+};
+
+const TEIRYOD: &str = env!("CARGO_BIN_EXE_teiryod");
+const HOME_UUID: &str = "11111111-1111-4111-8111-111111111111";
+const WORK_UUID: &str = "22222222-2222-4222-8222-222222222222";
+
+/// Both of an account's UUIDs are the same one here, for short.
+fn id_of(uuid: &str) -> String {
+    format!("claude:{uuid}:{uuid}")
+}
+
+/// Answers for the provider. The access token says whose login it is: what
+/// the profile of `access-<uuid>` names is `<uuid>`.
+struct Provider {
+    url: String,
+    /// `<path> <token>` of each request.
+    seen: Arc<Mutex<Vec<String>>>,
+}
+
+impl Provider {
+    fn start() -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for sock in listener.incoming() {
+                let mut sock = sock.unwrap();
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && sock.read(&mut byte).unwrap_or(0) == 1 {
+                    head.push(byte[0]);
+                }
+                let head = String::from_utf8_lossy(&head).into_owned();
+                let path = head.split(' ').nth(1).unwrap_or("").to_owned();
+                let token = head
+                    .lines()
+                    .filter_map(|l| l.split_once(": "))
+                    .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                    .map_or("", |(_, v)| v.trim_start_matches("Bearer "))
+                    .to_owned();
+                let uuid = token.trim_start_matches("access-");
+                let body = if path.ends_with("/profile") {
+                    format!(
+                        r#"{{"account":{{"uuid":"{uuid}","email":"{}@example.com"}},"organization":{{"uuid":"{uuid}"}}}}"#,
+                        &uuid[..1]
+                    )
+                } else {
+                    r#"{"five_hour":{"utilization":10},"seven_day":{"utilization":20}}"#.into()
+                };
+                log.lock().unwrap().push(format!("{path} {token}"));
+                let _ = write!(
+                    sock,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        Self { url, seen }
+    }
+
+    fn saw(&self, request: &str) -> bool {
+        self.seen.lock().unwrap().iter().any(|r| r == request)
+    }
+}
+
+struct Scratch {
+    dir: tempfile::TempDir,
+    provider: Provider,
+}
+
+impl Scratch {
+    fn new() -> Self {
+        // Under /tmp by name: a long $TMPDIR would push the socket's path past
+        // what can be bound, and the daemon to a shared fallback.
+        let dir = tempfile::Builder::new()
+            .prefix("teiryod-acc-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        for sub in ["home/.claude", "run", "data", "config", "bin"] {
+            std::fs::create_dir_all(dir.path().join(sub)).unwrap();
+        }
+        // The user's own Claude Code login, which nothing here may touch.
+        std::fs::write(dir.path().join("home/.claude/.credentials.json"), "theirs").unwrap();
+        Self {
+            dir,
+            provider: Provider::start(),
+        }
+    }
+
+    fn path(&self, sub: &str) -> PathBuf {
+        self.dir.path().join(sub)
+    }
+
+    fn command(&self) -> Command {
+        let mut cmd = Command::new(TEIRYOD);
+        cmd.env_clear()
+            .env("HOME", self.path("home"))
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", self.path("bin").display()),
+            )
+            .env("XDG_RUNTIME_DIR", self.path("run"))
+            .env("XDG_DATA_HOME", self.path("data"))
+            .env("XDG_CONFIG_HOME", self.path("config"))
+            .env("TEIRYO_CLAUDE_BASE_URL", &self.provider.url)
+            .stdin(Stdio::null());
+        cmd
+    }
+
+    fn account(&self, args: &[&str]) -> Output {
+        self.command().arg("account").args(args).output().unwrap()
+    }
+
+    fn ok(&self, args: &[&str]) -> String {
+        let out = self.account(args);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    fn refused(&self, args: &[&str]) -> String {
+        let out = self.account(args);
+        assert_eq!(out.status.code(), Some(1), "{args:?} was not refused");
+        String::from_utf8(out.stderr).unwrap()
+    }
+
+    /// Have the stand-in `claude` sign in as `uuid` from now on.
+    fn browser_is(&self, uuid: &str) {
+        let path = self.path("bin/claude");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s' '{{\"claudeAiOauth\":{{\"accessToken\":\"access-{uuid}\",\
+             \"refreshToken\":\"refresh-{uuid}\",\"expiresAt\":99999999999999,\
+             \"refreshTokenExpiresAt\":4102444800000}}}}' > \"$CLAUDE_CONFIG_DIR/.credentials.json\"\n"
+        );
+        // Through a child, so that no fork of a parallel test inherits the
+        // script open for writing and makes running it fail with ETXTBSY.
+        let status = Command::new("/bin/sh")
+            .args(["-c", "printf '%s' \"$1\" > \"$2\" && chmod 755 \"$2\"", "_"])
+            .arg(script)
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    fn data(&self) -> PathBuf {
+        self.path("data").join(teiryo_core::paths::DATA_DIR_NAME)
+    }
+
+    fn start_daemon(&self) -> Daemon {
+        let child = self
+            .command()
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let daemon = Daemon(child);
+        let socket = self.path("run").join(teiryo_core::paths::SOCKET_NAME);
+        wait_for("the socket", || socket.exists());
+        daemon
+    }
+}
+
+struct Daemon(Child);
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !done() {
+        assert!(Instant::now() < deadline, "{what} never came");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// A backup folder: `polls` polls under the old `claude:default`, and an
+/// identity. The returned storage keeps the polls in the write-ahead log, as a
+/// killed daemon would.
+fn backup(dir: &Path, uuid: &str, polls: usize) -> Storage {
+    std::fs::create_dir_all(dir).unwrap();
+    let mut storage = Storage::open(&dir.join("teiryo.db")).unwrap();
+    let account = Account {
+        id: AccountId::from("claude:default"),
+        provider: "claude".into(),
+        label: "default".into(),
+    };
+    storage.upsert_account(&account).unwrap();
+    for _ in 0..polls {
+        let windows = vec![QuotaWindow {
+            id: WindowId::from("weekly"),
+            label: "Weekly".into(),
+            scope: WindowScope::AccountWide,
+            reset_kind: ResetKind::Rolling(Duration::from_secs(7 * 86_400)),
+            unit: QuotaUnit::Percent,
+            used: 5.0,
+            limit: Some(100.0),
+            reset_at: None,
+        }];
+        let event = PollEvent {
+            id: PollId::generate(),
+            ts: chrono::Utc::now(),
+            provider: "claude".into(),
+            account: account.id.clone(),
+            trigger: PollTrigger::Scheduled,
+            outcome: PollOutcome::Success {
+                windows: windows.clone(),
+            },
+            latency_ms: 1,
+        };
+        storage.record_poll(&event, &windows, &[]).unwrap();
+    }
+    std::fs::write(
+        dir.join("identity.json"),
+        format!(
+            r#"{{"accountUuid":"{uuid}","organizationUuid":"{uuid}","emailAddress":"{}@example.com"}}"#,
+            &uuid[..1]
+        ),
+    )
+    .unwrap();
+    storage
+}
+
+/// The migration, start to finish: two histories imported, one account signed
+/// in to and one left archived, and the daemon polling the first.
+#[test]
+fn histories_are_imported_and_a_sign_in_goes_on_from_its_own() {
+    let scratch = Scratch::new();
+    let (home, work) = (scratch.path("home-backup"), scratch.path("work-backup"));
+    let _open = (backup(&home, HOME_UUID, 3), backup(&work, WORK_UUID, 2));
+    let files = ["teiryo.db", "teiryo.db-wal", "identity.json"];
+    let before = files.map(|f| std::fs::read(home.join(f)).unwrap());
+
+    let home_arg = home.to_str().unwrap();
+    let out = scratch.ok(&["import", home_arg, "--dry-run"]);
+    assert!(
+        out.starts_with("Would import 3 polls (3 readings)"),
+        "{out}"
+    );
+    assert!(scratch.ok(&["ls"]).contains("No accounts yet"));
+
+    let out = scratch.ok(&["import", home_arg]);
+    assert!(out.starts_with("Imported 3 polls"), "{out}");
+    assert!(out.contains(&id_of(HOME_UUID)), "{out}");
+    let out = scratch.ok(&["import", home_arg]);
+    assert!(out.starts_with("Already had 3 polls"), "{out}");
+    assert!(out.contains("teiryod is still stopped"), "{out}");
+    let out = scratch.ok(&["import", home_arg, "--dry-run"]);
+    assert!(out.starts_with("Already had 3 polls"), "{out}");
+    scratch.ok(&["import", work.to_str().unwrap(), "--label", "work"]);
+    assert_eq!(
+        files.map(|f| std::fs::read(home.join(f)).unwrap()),
+        before,
+        "the backup was changed"
+    );
+
+    scratch.browser_is(HOME_UUID);
+    let out = scratch.ok(&["add"]);
+    assert!(out.starts_with("Added 1@example.com"), "{out}");
+    assert!(out.contains("Goes on from its 3 polls"), "{out}");
+    assert!(
+        !out.contains("access-") && !out.contains("refresh-"),
+        "{out}"
+    );
+
+    let list = scratch.ok(&["ls"]);
+    assert!(
+        list.contains("login ends on 20") || list.contains("login ends on 21"),
+        "{list}"
+    );
+    assert!(
+        list.contains("work\n") && list.contains("archived"),
+        "{list}"
+    );
+
+    let _daemon = scratch.start_daemon();
+    let usage = |uuid| format!("/api/oauth/usage access-{uuid}");
+    wait_for("the first poll", || scratch.provider.saw(&usage(HOME_UUID)));
+    let extent = |uuid: &str| {
+        Storage::open(&scratch.data().join("teiryo.db"))
+            .unwrap()
+            .extent(&AccountId(id_of(uuid)))
+            .unwrap()
+            .polls
+    };
+    wait_for("the poll's record", || extent(HOME_UUID) == 4);
+    assert_eq!(extent(WORK_UUID), 2);
+
+    assert_eq!(
+        std::fs::read_to_string(scratch.path("home/.claude/.credentials.json")).unwrap(),
+        "theirs"
+    );
+    let log = std::fs::read_to_string(scratch.data().join("teiryo.log")).unwrap();
+    assert!(
+        !log.contains("access-") && !log.contains("refresh-"),
+        "{log}"
+    );
+}
+
+#[test]
+fn moving_history_needs_the_daemon_stopped_and_signing_in_does_not() {
+    let scratch = Scratch::new();
+    std::fs::create_dir_all(scratch.path("config/teiryo")).unwrap();
+    // The shortest cadence, so the daemon looks for accounts every 10 s.
+    std::fs::write(
+        scratch.path("config/teiryo/config.toml"),
+        "poll_interval_secs = 10\n",
+    )
+    .unwrap();
+    let dir = scratch.path("backup");
+    drop(backup(&dir, HOME_UUID, 1));
+    let daemon = scratch.start_daemon();
+    let dir = dir.to_str().unwrap();
+    assert!(scratch
+        .refused(&["import", dir])
+        .contains("teiryod is running"));
+    assert!(scratch
+        .refused(&["merge", "a", "b"])
+        .contains("teiryod is running"));
+
+    scratch.browser_is(WORK_UUID);
+    scratch.ok(&["add", "--label", "work"]);
+    let usage = format!("/api/oauth/usage access-{WORK_UUID}");
+    wait_for("the new account's poll", || scratch.provider.saw(&usage));
+
+    drop(daemon);
+    scratch.ok(&["import", dir]);
+}
+
+#[test]
+fn the_wrong_account_in_the_browser_changes_nothing() {
+    let scratch = Scratch::new();
+    scratch.browser_is(HOME_UUID);
+    scratch.ok(&["add", "--label", "home"]);
+    scratch.browser_is(WORK_UUID);
+    let err = scratch.refused(&["add", "--account", "home"]);
+    assert!(err.contains("signed in as 2@example.com"), "{err}");
+    assert!(!scratch.ok(&["ls"]).contains(WORK_UUID));
+
+    scratch.browser_is(HOME_UUID);
+    let out = scratch.ok(&["add", "--account", "home"]);
+    assert!(out.starts_with("Renewed home"), "{out}");
+}
+
+#[test]
+fn a_removed_account_keeps_its_name_and_can_then_be_merged() {
+    let scratch = Scratch::new();
+    let dir = scratch.path("backup");
+    drop(backup(&dir, HOME_UUID, 2));
+    scratch.ok(&["import", dir.to_str().unwrap(), "--into", "claude:old"]);
+    for (uuid, name) in [(HOME_UUID, "home"), (WORK_UUID, "work")] {
+        scratch.browser_is(uuid);
+        scratch.ok(&["add", "--label", name]);
+    }
+    let store = scratch.data().join("accounts/claude");
+    let mode = std::fs::metadata(&store).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
+
+    // No stand-in browser is needed: it is refused before one opens.
+    let err = scratch.refused(&["add", "--account", "claude:old"]);
+    assert!(err.contains("no sign-in can match"), "{err}");
+
+    scratch.ok(&["label", "work", "office"]);
+    assert!(scratch
+        .refused(&["merge", "office", "home"])
+        .contains("still has a login"));
+    scratch.ok(&["rm", "office"]);
+    let list = scratch.ok(&["ls"]);
+    assert!(list.contains("office\n"), "{list}");
+    let logins = std::fs::read_dir(&store)
+        .unwrap()
+        .filter(|e| {
+            let path = e.as_ref().unwrap().path();
+            path.extension().is_some_and(|x| x == "json")
+        })
+        .count();
+    assert_eq!(logins, 1);
+
+    let out = scratch.ok(&["merge", "claude:old", "home"]);
+    assert!(out.starts_with("Moved 2 polls"), "{out}");
+    assert!(!scratch.ok(&["ls"]).contains("claude:old"));
+}
+
+#[test]
+fn a_usage_error_exits_with_2_and_help_with_0() {
+    let scratch = Scratch::new();
+    assert_eq!(scratch.account(&["frobnicate"]).status.code(), Some(2));
+    assert!(scratch
+        .ok(&["--help"])
+        .contains("teiryod account <COMMAND>"));
+    let help = scratch.command().arg("--help").output().unwrap();
+    assert!(String::from_utf8_lossy(&help.stdout).contains("account"));
+}

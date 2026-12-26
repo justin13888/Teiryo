@@ -37,7 +37,7 @@ A hand-decoded, **never-changing** preamble runs before any bincode bytes:
 
 ```rust
 // First 6 bytes on every connection, raw — not bincode, so it can never itself go stale
-struct Hello { magic: [u8; 4] /* b"TEIR" */, protocol_version: u16 /* little-endian; currently 10 */ }
+struct Hello { magic: [u8; 4] /* b"TEIR" */, protocol_version: u16 /* little-endian; currently 11 */ }
 ```
 
 - Client sends the 6-byte Hello, followed (since v9) by its build commit. Daemon replies with **one raw status byte**: `0x00` accepted, `0x01` version mismatch. After `0x00` the daemon (since v9) sends its own build commit, then bincode frames may follow. After `0x01` the daemon (since v8) sends its own `PROTOCOL_VERSION` as a little-endian `u16`, then closes the connection without ever attempting to decode a `Request`.
@@ -134,6 +134,7 @@ struct AccountStatus {
     last_success: Option<DateTime<Utc>>, // when the poll backing `windows` completed
     configured_interval_secs: u32,       // config.toml's cadence for the provider, whatever is running
     schedule: PollSchedule,              // what the poll task is doing, as the scheduler decided it
+    login_ends_at: Option<DateTime<Utc>>, // when the user must sign in again, if the provider says
 }
 
 enum PollSchedule {
@@ -143,6 +144,7 @@ enum PollSchedule {
               next_recheck_at: Option<DateTime<Utc>> },
     Disabled,                                        // provider disabled in config.toml
     Unregistered,                                    // no poll task for the account
+    Archived,                                        // recorded history, no login: never polled
 }
 
 struct AccountHealth {
@@ -202,7 +204,7 @@ enum ConfigEdit {
 
 **`ProviderSettings` covers the registry, not just the file.** A compiled-in provider the config never mentions still gets a row, or a client would have no way to configure it.
 
-`schedule` on `AccountStatus` and `AccountHealth` is the poll task's own account of itself, so a client states it rather than inferring it. `Polling.next_poll_at` is the deadline the task is actually sleeping to — jitter and any rate-limit backoff included — so a "next poll in" countdown needs no arithmetic on `last_poll` and cadences; it is `None` only for the instant between a config change and the task re-arming. `Paused` means the credential is unusable and the daemon is re-checking it (re-reading the store, and renewing it on a backoff — see [architecture.md](architecture.md)): it resumes on its own, unlike `Disabled`, and `reason` carries the latest failure with the adapter's remedy, which may be newer than `last_poll` because a failed renewal is not a poll. `configured_interval_secs` is the cadence `config.toml` sets for the account's provider, reported in every state: it is the spacing stored readings are expected to have, which is what a client judging gaps in a series wants, where `Polling.interval_secs` is the cadence in force right now. A re-check is not a poll and wakes no `AwaitUpdate`, so a client showing these deadlines asks `Status` again once one has passed (the TUI: two seconds after it, then every ten while it stays passed) — that is how a paused account's next re-check and newer `reason` reach it. Both replaced `poll_interval_secs` in protocol v10, which overloaded `0` to mean disabled, unregistered *and* paused, so a paused account could not be told from a disabled one. See [domain.md](domain.md) and [architecture.md](architecture.md).
+`schedule` on `AccountStatus` and `AccountHealth` is the poll task's own account of itself, so a client states it rather than inferring it. `Polling.next_poll_at` is the deadline the task is actually sleeping to — jitter and any rate-limit backoff included — so a "next poll in" countdown needs no arithmetic on `last_poll` and cadences; it is `None` only for the instant between a config change and the task re-arming. `Paused` means the credential is unusable and the daemon is re-checking it (re-reading the store, and renewing it on a backoff — see [architecture.md](architecture.md)): it resumes on its own, unlike `Disabled`, and `reason` carries the latest failure with the adapter's remedy, which may be newer than `last_poll` because a failed renewal is not a poll. `configured_interval_secs` is the cadence `config.toml` sets for the account's provider, reported in every state: it is the spacing stored readings are expected to have, which is what a client judging gaps in a series wants, where `Polling.interval_secs` is the cadence in force right now. `Archived` (protocol v11) is an account the database knows and no login does: its `windows` are the last ones ever read, `PollNow` for it is refused with `BadRequest`, and it counts for nothing in its provider's health. `login_ends_at` (also v11) is the date no renewal goes past, so a client can warn before polling stops. Accounts come, go and are renamed while the daemon runs; that advances the config generation, so a waiting `AwaitUpdate { config_gen }` returns `Config` and the client asks `Status` again. A re-check is not a poll and wakes no `AwaitUpdate`, so a client showing these deadlines asks `Status` again once one has passed (the TUI: two seconds after it, then every ten while it stays passed) — that is how a paused account's next re-check and newer `reason` reach it. Both replaced `poll_interval_secs` in protocol v10, which overloaded `0` to mean disabled, unregistered *and* paused, so a paused account could not be told from a disabled one. See [domain.md](domain.md) and [architecture.md](architecture.md).
 
 **Windows carry their render hint.** `WindowView` pairs each `QuotaWindow` with the `RenderHint` its adapter produced, so warn/critical thresholds and the provider caveat (`"blocks entirely at cap"` vs. `"auto-downgrades, doesn't block"`) reach the client instead of being hardcoded there. Pairing them in one struct rather than parallel `Vec`s makes it impossible for the two to drift apart. See [providers.md](providers.md).
 
@@ -210,7 +212,7 @@ enum ConfigEdit {
 
 It has to travel on `Status` rather than be derived client-side: the restart anchoring a weekly window is routinely days older than the 48 hours of series a dashboard fetches, and it is inferred from consecutive polls the client never sees individually. `None` means no restart has been observed, in which case the provider's own arithmetic is all there is. Added in protocol v6.
 
-**A provider whose discovery failed is still listed.** Account discovery is a local credential read the daemon makes at startup, and repeats for a provider with no accounts until it finds some; while it fails the provider has no accounts at all, so `Status` is empty and nothing else on the wire says why. `ProviderHealth.discovery_error` carries the adapter's own message (for Claude on macOS, e.g. that no Claude Code login is in the Keychain), on a `ProviderHealth` with empty `accounts`. A client showing an empty dashboard asks `Providers` and reports it, rather than claiming to wait for a daemon it is already talking to. Added in protocol v7.
+**A provider whose discovery failed is still listed.** Account discovery is a local read the daemon repeats all the time; while it finds none, `Status` holds at most archived accounts and nothing else on the wire says why. `ProviderHealth.discovery_error` carries the adapter's own message (for Claude, that no account was added yet), on a `ProviderHealth` with no accounts but archived ones. A client showing an empty dashboard asks `Providers` and reports it, rather than claiming to wait for a daemon it is already talking to. Added in protocol v7.
 
 **`last_poll` vs. `last_success`.** `windows` is served from the latest *successful* poll while `last_poll` is the latest poll of any outcome. After a failure the two diverge, and only `last_success` says how stale the displayed windows are — a client that reports staleness from `last_poll` would claim fresh data it does not have.
 

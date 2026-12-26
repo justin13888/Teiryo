@@ -13,7 +13,7 @@ use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use ratatui::Frame;
 
 use teiryo_core::domain::{ClientKind, PollOutcome, PollTrigger, QuotaUnit, WindowScope};
-use teiryo_core::{PollEvent, PollSchedule, ProviderHealth, WindowRollover, WindowView};
+use teiryo_core::{AccountId, PollEvent, PollSchedule, ProviderHealth, WindowRollover, WindowView};
 
 use crate::app::{App, DetailTab, Pane, TimeRange, Trend};
 use crate::metrics;
@@ -413,7 +413,7 @@ fn render_activity(
             .iter()
             .enumerate()
             .map(|(i, event)| {
-                let line = activity_line(event, now);
+                let line = activity_line(event, app.account_name(&event.account), now);
                 if Some(i) == selected {
                     line.patch_style(theme::selected())
                 } else {
@@ -433,7 +433,7 @@ fn render_activity(
             .border_style(theme::border(app.focus == Pane::Detail))
             .title(Span::styled(" Details ", theme::heading()));
         let inner = block.inner(area);
-        let lines = details_lines(event, now);
+        let lines = details_lines(event, app.account_name(&event.account), now);
         // Wrapped, so a row is as many as its width needs; the error text is
         // the line most likely to run long.
         let width = usize::from(inner.width.max(1));
@@ -492,7 +492,11 @@ fn wrapped_rows(text: &str, width: usize) -> usize {
 const DETAILS_BESIDE_MIN_WIDTH: u16 = 90;
 
 /// Everything a poll event carries, one field to a line.
-pub(super) fn details_lines(event: &PollEvent, now: DateTime<Utc>) -> Vec<Line<'static>> {
+pub(super) fn details_lines(
+    event: &PollEvent,
+    account: String,
+    now: DateTime<Utc>,
+) -> Vec<Line<'static>> {
     let field = |name: &str, value: String, style: Style| {
         Line::from(vec![
             Span::styled(format!(" {name:<9}"), theme::dim()),
@@ -528,7 +532,8 @@ pub(super) fn details_lines(event: &PollEvent, now: DateTime<Utc>) -> Vec<Line<'
             plain,
         ),
         field("provider", event.provider.clone(), plain),
-        field("account", event.account.to_string(), plain),
+        field("account", account, plain),
+        field("id", event.account.to_string(), plain),
         field(
             "trigger",
             match &event.trigger {
@@ -612,7 +617,7 @@ pub(super) fn details_lines(event: &PollEvent, now: DateTime<Utc>) -> Vec<Line<'
     lines
 }
 
-fn activity_line(event: &PollEvent, now: DateTime<Utc>) -> Line<'static> {
+fn activity_line(event: &PollEvent, account: String, now: DateTime<Utc>) -> Line<'static> {
     let (text, failed) = outcome_text(event);
     Line::from(vec![
         Span::styled(format!(" {} ", trigger_glyph(&event.trigger)), theme::dim()),
@@ -620,10 +625,7 @@ fn activity_line(event: &PollEvent, now: DateTime<Utc>) -> Line<'static> {
         // Padded in cells like the label column, not by `format!`'s char
         // count: mixing the two is how a cell-truncated string ends up
         // char-padded and the row's later columns shift.
-        Span::raw(format!(
-            "  {}",
-            pad_to_cells(&truncate(&event.account.to_string(), 21), 22)
-        )),
+        Span::raw(format!("  {}", pad_to_cells(&truncate(&account, 21), 22))),
         Span::styled(
             pad_to_cells(&truncate(&text, 39), 40),
             Style::default().fg(if failed { theme::CRIT } else { theme::OK }),
@@ -649,7 +651,7 @@ fn render_health(
     let mut lines = Vec::new();
     for provider in &app.health {
         lines.push(provider_line(provider));
-        lines.extend(account_lines(provider, now));
+        lines.extend(account_lines(provider, |id| app.account_name(id), now));
     }
     // Unwrapped, unlike before: a wrapped line has no columns to the right, so
     // wrapping and a sideways scroll cannot both be right. Scrolling is the
@@ -693,19 +695,28 @@ fn provider_line(provider: &ProviderHealth) -> Line<'static> {
     Line::from(spans)
 }
 
-fn account_lines(provider: &ProviderHealth, now: DateTime<Utc>) -> Vec<Line<'static>> {
+fn account_lines(
+    provider: &ProviderHealth,
+    name: impl Fn(&AccountId) -> String,
+    now: DateTime<Utc>,
+) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     for account in &provider.accounts {
         let healthy = account.consecutive_failures == 0;
+        let archived = account.schedule == PollSchedule::Archived;
         let mut spans = vec![
             Span::raw("     "),
-            Span::styled(
-                if healthy { "ok  " } else { "fail" },
-                Style::default().fg(if healthy { theme::OK } else { theme::CRIT }),
-            ),
+            if archived {
+                Span::styled("—   ", theme::dim())
+            } else {
+                Span::styled(
+                    if healthy { "ok  " } else { "fail" },
+                    Style::default().fg(if healthy { theme::OK } else { theme::CRIT }),
+                )
+            },
             Span::raw(format!(
                 "  {}",
-                pad_to_cells(&truncate(&account.account.to_string(), 23), 24)
+                pad_to_cells(&truncate(&name(&account.account), 23), 24)
             )),
         ];
         if !healthy {
@@ -747,6 +758,7 @@ fn account_lines(provider: &ProviderHealth, now: DateTime<Utc>) -> Vec<Line<'sta
                 pause_reason = Some(reason);
             }
             PollSchedule::Disabled => spans.push(Span::styled("disabled", theme::dim())),
+            PollSchedule::Archived => spans.push(Span::styled("archived", theme::dim())),
             PollSchedule::Unregistered => {}
         }
         if let Some(ts) = account.last_poll_ts {
@@ -1005,7 +1017,7 @@ mod tests {
         const COLUMN: usize = 22;
         for account in wide_inputs(COLUMN) {
             let event = event(&account, PollOutcome::Success { windows: vec![] });
-            let line = activity_line(&event, now());
+            let line = activity_line(&event, account.clone(), now());
             // The span carries the two-space gutter ahead of the column.
             let drawn = cells(&line.spans[2].content);
             assert_eq!(
@@ -1026,7 +1038,7 @@ mod tests {
                 PollOutcome::SchemaDrift(message.clone()),
                 PollOutcome::NetworkError(message.clone()),
             ] {
-                let line = activity_line(&event("acct", outcome), now());
+                let line = activity_line(&event("acct", outcome), "acct".into(), now());
                 let drawn = cells(&line.spans[3].content);
                 assert_eq!(
                     drawn, COLUMN,
@@ -1096,7 +1108,7 @@ mod tests {
                 last_error: None,
                 discovery_error: None,
             };
-            let lines = account_lines(&health, now());
+            let lines = account_lines(&health, ToString::to_string, now());
             // Gutter again: five cells of indent, the ok/fail flag, then the
             // column behind two spaces.
             let drawn = cells(&lines[0].spans[2].content);
