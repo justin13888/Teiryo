@@ -33,7 +33,7 @@ pub use protocol::wire::{
     ProviderHealth, ProviderSettings, Request, Response, WindowView,
 };
 pub use rollover::{is_collapse, ObservedStart, RolloverKind, WindowRollover, RESET_TOLERANCE};
-pub use storage::{Storage, StorageError, MAX_HISTORY_POINTS};
+pub use storage::{HistoryExtent, Storage, StorageError, Transfer, MAX_HISTORY_POINTS};
 
 #[cfg(test)]
 mod tests {

@@ -7,6 +7,8 @@
 //! trip losslessly; `quota_snapshot` rows are the normalized, queryable
 //! history the TUI's sparklines read.
 
+mod transfer;
+
 use std::path::Path;
 
 use chrono::{DateTime, TimeZone, Utc};
@@ -17,6 +19,8 @@ use crate::domain::{
     QuotaWindow, WindowId,
 };
 use crate::rollover::{RolloverKind, WindowRollover};
+
+pub use transfer::{HistoryExtent, Transfer};
 
 /// Hard ceiling on the points [`Storage::history`] returns *per window*,
 /// applied even when the caller asks for no downsampling. Nothing prunes the
@@ -37,6 +41,9 @@ pub enum StorageError {
     /// A stored value was structurally invalid (e.g. unparseable ULID).
     #[error("corrupt row: {0}")]
     Corrupt(String),
+    /// History could not be imported or merged as asked. Nothing changed.
+    #[error("{0}")]
+    Transfer(String),
 }
 
 /// Handle to the Teiryo database. Synchronous by design — it is used from
