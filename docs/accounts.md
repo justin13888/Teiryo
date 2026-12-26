@@ -1,0 +1,75 @@
+# Accounts
+
+teiryod polls any number of accounts at once and keeps each one's history apart. It has its own logins: it neither reads nor changes the one Claude Code uses in `~/.claude`.
+
+```bash
+teiryod account add                  # sign in; repeat once per account
+teiryod account ls                   # ids, labels, when each login ends, history
+teiryod account label ACCOUNT NAME   # the label starts out as the email
+teiryod account rm ACCOUNT           # delete the login, keep the history
+```
+
+`ACCOUNT` is an id or a label. A running daemon notices each change within about 30 seconds. For a remote daemon, run these on its host.
+
+## Signing in
+
+`account add` runs Claude Code's own `claude auth login`, so `claude` has to be installed on that host. It works over SSH: open the printed URL anywhere and paste the code back. The browser decides which account that is, so use a private window for each. `--account ACCOUNT` refuses any account but that one.
+
+The account is then recognised by its account and organization ids, not by its email or by which Unix user signed in. Signing in to an account that is already there renews its login and goes on with its history.
+
+A long-lived token from `claude setup-token` is no substitute: it reportedly lacks the `user:profile` scope that reading usage and identifying the account need.
+
+**A login ends on a fixed date.** teiryod renews the short-lived access token by itself, but no renewal moves that date. `account ls` shows it, and the TUI starts warning 7 days before. Run `teiryod account add` again before then; polling goes on without a gap.
+
+**Before you rely on it:** Anthropic's [terms for Claude Code](https://code.claude.com/docs/en/legal-and-compliance) restrict third-party software that stores or uses Claude.ai credentials. teiryo stores these logins and uses them unattended, against an endpoint Anthropic does not document. Whether to is your decision.
+
+## Always on
+
+On Linux with systemd, `--service` keeps teiryod running without a TUI:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/justin13888/Teiryo/master/scripts/install.sh | sh -s -- --service
+sudo loginctl enable-linger "$(id -un)"   # also from boot and after logout
+```
+
+Stop it with `systemctl --user stop teiryod`. If a client stops the daemon instead, it is back within 30 seconds.
+
+## Importing history
+
+`teiryod account import DIR` adds the history of another teiryo: another user's, another host's, or an old backup. `DIR` needs `teiryo.db`, `teiryo.db-wal` if there is one, and `identity.json`, which says whose history it is:
+
+```json
+{"accountUuid": "…", "organizationUuid": "…", "emailAddress": "…"}
+```
+
+To make one for user `$u`, whose Claude Code is signed in to the account that was polled:
+
+```bash
+umask 077; out=~/teiryo-export; mkdir -p "$out/$u"; h=$(getent passwd "$u" | cut -d: -f6)
+sudo pkill -x -u "$u" teiryo; sudo pkill -x -u "$u" teiryod; sleep 2
+sudo sh -c 'cp "$1"/.local/share/teiryo/teiryo.db* "$2"/' _ "$h" "$out/$u"
+sudo python3 -I -c 'import json,sys; a=json.load(open(sys.argv[1])).get("oauthAccount") or {}; print(json.dumps({k: a.get(k) for k in ("accountUuid","organizationUuid","emailAddress")}))' "$h/.claude.json" > "$out/$u/identity.json"
+sudo chown -R "$(id -un)": "$out"
+```
+
+This copies no login. Then, with teiryod stopped:
+
+```bash
+teiryod account import ~/teiryo-export/USER --dry-run
+teiryod account import ~/teiryo-export/USER
+```
+
+- The order does not matter: an account can be imported before or after it is added.
+- Importing works on a copy, and importing again adds only what is missing.
+- If `identity.json` has no ids (that user had logged out), pass `--into claude:NAME` to import under a made-up id, and `teiryod account merge claude:NAME ACCOUNT` once the account is known.
+- An account with a history and no login is **archived**: shown last, with its last readings, and never polled.
+
+## Upgrading from a version that read `~/.claude`
+
+Those versions recorded everything as the account `claude:default`. After upgrading it is archived, and nothing is polled until you sign in:
+
+```bash
+teiryod account add
+systemctl --user stop teiryod 2>/dev/null || pkill -x -u "$USER" teiryod   # after quitting teiryo
+teiryod account merge claude:default ACCOUNT
+```

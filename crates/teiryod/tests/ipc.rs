@@ -1180,8 +1180,8 @@ fn an_unusable_credential_is_reported_as_a_pause_with_its_reason() {
     });
 }
 
-/// An adapter with no local login: discovery fails, as Claude's did on macOS
-/// before it read the Keychain.
+/// An adapter with no login: discovery fails, as Claude's does before the first
+/// `teiryod account add`.
 struct NoLoginAdapter;
 
 #[async_trait]

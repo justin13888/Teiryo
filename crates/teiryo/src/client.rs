@@ -69,11 +69,9 @@ pub const AWAIT_TIMEOUT_MS: u32 = 25_000;
 ///
 /// The connect succeeds as soon as the daemon has bound, but it answers only
 /// once it reaches its accept loop, after opening the database and running
-/// account discovery. Discovery may read the macOS Keychain through
-/// `/usr/bin/security` under a 5 s bound, which a pending access prompt runs
-/// out, so a freshly spawned daemon can legitimately take that long before
-/// answering. This bound sits well above that worst case: a slow
-/// first launch waits instead of failing.
+/// account discovery. On a large database, a slow disk or a busy host that can
+/// take seconds, so this bound is generous: a slow first launch waits instead
+/// of failing.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// First wait before a reconnect attempt; it doubles on each failure.

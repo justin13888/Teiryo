@@ -13,8 +13,11 @@ Prebuilt binaries cover x86_64/aarch64 Linux (glibc 2.35+) and Apple-silicon mac
 ```bash
 curl -fsSL https://raw.githubusercontent.com/justin13888/Teiryo/master/scripts/install.sh | sh
 # curl -fsSL https://raw.githubusercontent.com/justin13888/Teiryo/master/scripts/install.sh | sh -s -- --version <version>
+teiryod account add   # sign in; once per Claude account (needs Claude Code installed)
 teiryo
 ```
+
+See [docs/accounts.md](docs/accounts.md) for several accounts, running the daemon around the clock (`--service`), and importing or moving history. **Upgrading from a version that read `~/.claude`?** Sign in as above, then [merge your old history](docs/accounts.md#upgrading-from-a-version-that-read-claude).
 
 The installer puts `teiryo` and `teiryod` in `~/.local/bin` (or `--dir`, `$TEIRYO_INSTALL_DIR`) and restarts your daemon; other users' daemons on a shared host are left alone. Open TUIs keep running the old build until you relaunch them. If a daemon from an older version is still running anyway (an upgrade by other means, or a remote host), `teiryo` replaces it on launch.
 
@@ -27,10 +30,10 @@ commit:   f78c2ce0f940 (2026-10-17T17:52:31+02:00)
 profile:  release
 rustc:    rustc 1.99.1 (58cf8f9c3 2026-10-13)
 built:    2026-10-18T19:55:42Z
-protocol: v10
+protocol: v11
 ```
 
-To uninstall, quit `teiryo`, run `pkill -x -u "$USER" teiryod`, and delete `teiryo` and `teiryod` from the install directory.
+To uninstall, quit `teiryo`, run `pkill -x -u "$USER" teiryod`, and delete `teiryo` and `teiryod` from the install directory. If you installed the service, first run `systemctl --user disable --now teiryod` and delete `~/.config/systemd/user/teiryod.service`. Logins and history stay in `~/.local/share/teiryo` (`teiryod account rm` deletes a login).
 
 > [!NOTE]
 > - macOS browser downloads are quarantined (binaries aren't notarized): `xattr -d com.apple.quarantine teiryo teiryod`.
