@@ -74,9 +74,9 @@ pub struct SharedState {
     /// at all: the reset that anchors a weekly window is routinely older than
     /// any history a dashboard fetches.
     pub observed_starts: HashMap<(AccountId, WindowId), ObservedStart>,
-    /// Why account discovery failed, per provider. A provider with no
-    /// accounts re-runs discovery until it finds some, and each attempt
-    /// replaces or clears its entry, so an entry is the latest reason; it is what
+    /// Why account discovery failed, per provider. Discovery keeps running,
+    /// and each attempt replaces or clears its provider's entry, so an entry
+    /// is the latest reason; it is what
     /// lets `Providers` explain an empty dashboard instead of leaving the
     /// failure in the log alone.
     pub discovery_errors: HashMap<ProviderId, String>,
@@ -369,6 +369,37 @@ impl Daemon {
         };
         drop(st);
         self.config_tx.send_replace(generation);
+    }
+
+    /// Wake every client waiting for news, for a change that is neither a poll
+    /// nor a config load: accounts came, went or were renamed. It shares the
+    /// config's clock, whose wakeup has a client fetch its state again.
+    pub fn announce(&self) {
+        let generation = {
+            let mut st = self.state.borrow_mut();
+            st.config_state.generation += 1;
+            st.config_state.generation
+        };
+        self.config_tx.send_replace(generation);
+    }
+
+    /// Take over a running account's new label.
+    pub fn relabel(&self, account: &Account) {
+        let mut st = self.state.borrow_mut();
+        if let Err(e) = st.storage.upsert_account(account) {
+            tracing::error!(account = %account.id, error = %e, "failed to persist account");
+        }
+        if let Some(known) = st.accounts.iter_mut().find(|a| a.id == account.id) {
+            known.label.clone_from(&account.label);
+        }
+    }
+
+    /// Whether `account` has a poll task.
+    pub fn is_polled(&self, account: &Account) -> bool {
+        self.state
+            .borrow()
+            .schedules
+            .contains_key(&(account.provider.clone(), account.id.clone()))
     }
 
     /// Record a completed poll: persist, update caches/health, publish.

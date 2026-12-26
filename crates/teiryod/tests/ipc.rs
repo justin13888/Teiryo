@@ -1440,7 +1440,8 @@ fn a_login_after_startup_is_discovered_and_polled() {
             other => panic!("expected Providers, got {other:?}"),
         }
 
-        // Once found, discovery stops: the account's poll task owns it now.
+        // Found on the second discovery. More follow, but not within the time
+        // this takes, and finding the same account again starts nothing.
         assert_eq!(
             adapter
                 .discoveries

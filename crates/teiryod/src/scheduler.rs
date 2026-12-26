@@ -6,8 +6,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::Utc;
 use teiryo_core::{
-    Account, AuthError, Credential, PollEvent, PollId, PollOutcome, PollSchedule, PollTrigger,
-    ProbeError, ProviderAdapter,
+    Account, AccountId, AuthError, Credential, PollEvent, PollId, PollOutcome, PollSchedule,
+    PollTrigger, ProbeError, ProviderAdapter,
 };
 use tokio::sync::{mpsc, watch};
 
@@ -425,6 +425,11 @@ pub fn spawn_poller(
             if !gate.credential_stale {
                 refresh_backoff = RefreshBackoff::default();
             }
+            // The sender goes when the account does. Checked here because every
+            // wait below ends when it goes, and would again at once.
+            if schedule_rx.has_changed().is_err() {
+                break;
+            }
             let schedule = *schedule_rx.borrow_and_update();
             let step = gate.next_step(schedule, poll_immediately);
             // Jittered here, once, so the deadline clients are told is the
@@ -574,10 +579,90 @@ pub fn start_account(daemon: &Daemon, adapter: &Rc<dyn ProviderAdapter>, account
     daemon.state.borrow_mut().pollers.insert(key, tx);
 }
 
-/// How long to wait between discovery attempts for a provider with no
-/// accounts: the credential re-check's cadence, for the same reason — it is a
-/// local read that costs the provider nothing, and a login should be noticed
-/// about as fast as a re-login is.
+/// Take an account out of service: its login is gone, its history stays.
+/// Dropping the schedule's sender is what ends the poll task.
+fn stop_account(daemon: &Daemon, provider: &str, account: &AccountId) {
+    let key = (provider.to_owned(), account.clone());
+    let mut st = daemon.state.borrow_mut();
+    st.accounts.retain(|a| a.id != *account);
+    st.pollers.remove(&key);
+    st.schedules.remove(&key);
+    st.health.remove(&key);
+    st.poll_schedules.remove(account);
+}
+
+/// Bring the running accounts of `adapter`'s provider in line with what
+/// discovery just answered: start the new ones, stop the ones that are gone,
+/// and take over changed labels. Accounts it still has are left running.
+///
+/// "Not logged in" is an answer, that there are none. Any other error is the
+/// absence of one: the store could not be read, which says nothing about the
+/// accounts already running, so they are left alone.
+pub fn reconcile(
+    daemon: &Daemon,
+    adapter: &Rc<dyn ProviderAdapter>,
+    found: Result<Vec<Account>, AuthError>,
+) {
+    let provider = adapter.id();
+    let error = found.as_ref().err().map(ToString::to_string);
+    {
+        let mut st = daemon.state.borrow_mut();
+        // Logged on the edge, like a credential pause: the same missing login
+        // every 30 s for hours says nothing new.
+        if let Some(message) = &error {
+            if st.discovery_errors.get(&provider) != Some(message) {
+                tracing::warn!(provider, error = %message, "account discovery failed");
+            }
+        }
+        match error {
+            Some(message) => st.discovery_errors.insert(provider.clone(), message),
+            None => st.discovery_errors.remove(&provider),
+        };
+    }
+    let found = match found {
+        Ok(accounts) => accounts,
+        Err(AuthError::NotLoggedIn(_)) => Vec::new(),
+        Err(_) => return,
+    };
+    let running: Vec<Account> = daemon
+        .state
+        .borrow()
+        .accounts
+        .iter()
+        .filter(|a| a.provider == provider)
+        .cloned()
+        .collect();
+    let mut changed = false;
+    for gone in running
+        .iter()
+        .filter(|a| !found.iter().any(|f| f.id == a.id))
+    {
+        tracing::info!(provider, account = %gone.id, "account removed — polling stopped");
+        stop_account(daemon, &provider, &gone.id);
+        changed = true;
+    }
+    for account in found {
+        match running.iter().find(|a| a.id == account.id) {
+            Some(known) if *known == account => {}
+            Some(_) => {
+                daemon.relabel(&account);
+                changed = true;
+            }
+            None => {
+                tracing::info!(provider, account = %account.id, "account found — polling");
+                start_account(daemon, adapter, account);
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        daemon.announce();
+    }
+}
+
+/// How long to wait between discoveries: the credential re-check's cadence,
+/// for the same reason — it is a local read that costs the provider nothing,
+/// and a new account should be noticed about as fast as a re-login is.
 fn rediscovery_interval(daemon: &Daemon, provider: &str) -> Duration {
     daemon
         .state
@@ -587,17 +672,12 @@ fn rediscovery_interval(daemon: &Daemon, provider: &str) -> Duration {
         .min(CREDENTIAL_RECHECK_MAX)
 }
 
-/// Keep re-running discovery for a provider that came up with no accounts,
-/// until it finds some; then start them exactly as startup does and stop.
+/// Keep re-running discovery for as long as the daemon runs, so accounts are
+/// added and removed without a restart.
 ///
-/// Without this a provider whose login was missing when the daemon started —
-/// the user had not logged in yet, or the Keychain item was unavailable — had
-/// no account and no task for the life of the process, and logging in did
-/// nothing until a restart.
-///
-/// A disabled provider waits on the config instead, as its poll task would
-/// park: nobody is going to look at it, and re-enabling it re-discovers at
-/// once rather than after a full wait. Must be called from within a
+/// A disabled provider waits on the config instead, as its poll tasks park:
+/// nobody is going to look at it, and re-enabling it re-discovers at once
+/// rather than after a full wait. Must be called from within a
 /// `tokio::task::LocalSet`.
 pub fn spawn_rediscovery(daemon: &Daemon, adapter: Rc<dyn ProviderAdapter>) {
     let daemon = daemon.clone();
@@ -626,35 +706,8 @@ pub fn spawn_rediscovery(daemon: &Daemon, adapter: Rc<dyn ProviderAdapter>) {
                 }
             }
             immediately = false;
-            match adapter.discover_accounts().await {
-                Ok(accounts) if accounts.is_empty() => {
-                    // No error to report, and nothing to start: an adapter
-                    // that answers "no accounts" is asked again later.
-                    daemon.state.borrow_mut().discovery_errors.remove(&provider);
-                }
-                Ok(accounts) => {
-                    daemon.state.borrow_mut().discovery_errors.remove(&provider);
-                    tracing::info!(
-                        provider,
-                        accounts = accounts.len(),
-                        "accounts discovered after startup — starting polls"
-                    );
-                    for account in accounts {
-                        start_account(&daemon, &adapter, account);
-                    }
-                    break;
-                }
-                Err(e) => {
-                    let message = e.to_string();
-                    let mut st = daemon.state.borrow_mut();
-                    // Logged on the edge, like a credential pause: the same
-                    // missing login every 30 s for hours says nothing new.
-                    if st.discovery_errors.get(&provider) != Some(&message) {
-                        tracing::warn!(provider, error = %message, "account discovery failed");
-                    }
-                    st.discovery_errors.insert(provider.clone(), message);
-                }
-            }
+            let found = adapter.discover_accounts().await;
+            reconcile(&daemon, &adapter, found);
         }
     });
 }
@@ -684,7 +737,11 @@ async fn poll_once(
     } else {
         tracing::debug!(provider = %event.provider, account = %event.account, latency_ms = event.latency_ms, "poll ok");
     }
-    daemon.record_event(&event);
+    // An account removed while its poll was under way is not polled any more:
+    // what came back, likely "no such login", is nobody's news.
+    if daemon.is_polled(account) {
+        daemon.record_event(&event);
+    }
     Polled {
         outcome: event.outcome,
         stage: polled.stage,
@@ -1598,5 +1655,204 @@ mod tests {
         }
         assert_eq!(b.delay(), REFRESH_BACKOFF_MAX);
         assert!(b.failed(now, "y".into()), "a different failure is news");
+    }
+
+    /// A provider whose accounts and discovery errors the test sets.
+    struct Roster {
+        found: std::sync::Mutex<Result<Vec<Account>, AuthError>>,
+        probed: std::sync::Mutex<Vec<(String, tokio::time::Instant)>>,
+    }
+
+    impl Roster {
+        fn of(ids: &[&str]) -> Rc<Self> {
+            Rc::new(Self {
+                found: std::sync::Mutex::new(Ok(ids.iter().map(|id| member(id)).collect())),
+                probed: std::sync::Mutex::default(),
+            })
+        }
+
+        fn now(&self, found: Result<Vec<Account>, AuthError>) {
+            *self.found.lock().unwrap() = found;
+        }
+
+        /// Which accounts were probed since the last call, in order.
+        fn take_probed(&self) -> Vec<(String, tokio::time::Instant)> {
+            std::mem::take(&mut *self.probed.lock().unwrap())
+        }
+    }
+
+    fn member(id: &str) -> Account {
+        Account {
+            id: AccountId::from(id),
+            provider: "roster".into(),
+            label: format!("label of {id}"),
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl teiryo_core::Authenticator for Roster {
+        async fn discover_accounts(&self) -> Result<Vec<Account>, AuthError> {
+            self.found.lock().unwrap().clone()
+        }
+        async fn credential_for(&self, _: &Account) -> Result<Credential, AuthError> {
+            Ok(Credential::ApiKey(secrecy::SecretString::from("key")))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl teiryo_core::Prober for Roster {
+        async fn probe(
+            &self,
+            account: &Account,
+            _: &Credential,
+        ) -> Result<teiryo_core::RawResponse, ProbeError> {
+            self.probed
+                .lock()
+                .unwrap()
+                .push((account.id.0.clone(), tokio::time::Instant::now()));
+            Err(ProbeError::Network("offline".into()))
+        }
+    }
+
+    impl teiryo_core::QuotaParser for Roster {
+        fn parse(
+            &self,
+            _: &teiryo_core::RawResponse,
+        ) -> Result<Vec<teiryo_core::QuotaWindow>, teiryo_core::ParseError> {
+            Ok(Vec::new())
+        }
+    }
+
+    impl teiryo_core::WindowPresenter for Roster {
+        fn render_hint(&self, _: &teiryo_core::QuotaWindow) -> teiryo_core::RenderHint {
+            unreachable!("no windows are ever reported")
+        }
+    }
+
+    impl ProviderAdapter for Roster {
+        fn id(&self) -> String {
+            "roster".into()
+        }
+    }
+
+    /// Run `test` against a daemon that has discovered `roster` and keeps
+    /// re-discovering it.
+    async fn with_roster<F: std::future::Future<Output = ()>>(
+        roster: Rc<Roster>,
+        test: impl FnOnce(Daemon) -> F,
+    ) {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let storage = teiryo_core::Storage::open_in_memory().unwrap();
+                let daemon = Daemon::new(storage, "config.toml".into(), vec!["roster".into()]);
+                let adapter: Rc<dyn ProviderAdapter> = roster.clone();
+                reconcile(&daemon, &adapter, adapter.discover_accounts().await);
+                spawn_rediscovery(&daemon, adapter);
+                test(daemon.clone()).await;
+                daemon.shutdown_tx.send_replace(true);
+            })
+            .await;
+    }
+
+    fn running(daemon: &Daemon) -> Vec<String> {
+        let mut ids: Vec<_> = daemon
+            .state
+            .borrow()
+            .accounts
+            .iter()
+            .map(|a| a.id.0.clone())
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    fn ids(probed: &[(String, tokio::time::Instant)]) -> std::collections::BTreeSet<&str> {
+        probed.iter().map(|(id, _)| id.as_str()).collect()
+    }
+
+    const FEW_POLLS: Duration = Duration::from_secs(600);
+
+    #[tokio::test(start_paused = true)]
+    async fn accounts_come_and_go_without_a_restart() {
+        let roster = Roster::of(&["a", "b"]);
+        with_roster(roster.clone(), |daemon| async move {
+            tokio::time::sleep(FEW_POLLS).await;
+            assert_eq!(ids(&roster.take_probed()), ["a", "b"].into());
+            let generation = daemon.config_state().generation;
+
+            roster.now(Ok(vec![member("b"), member("c")]));
+            tokio::time::sleep(Duration::from_secs(40)).await;
+            assert_eq!(running(&daemon), ["b", "c"]);
+            assert!(
+                daemon.config_state().generation > generation,
+                "clients were not told"
+            );
+            roster.take_probed();
+            tokio::time::sleep(FEW_POLLS).await;
+            assert_eq!(ids(&roster.take_probed()), ["b", "c"].into());
+
+            // And back again: its task is a new one.
+            roster.now(Ok(vec![member("a")]));
+            tokio::time::sleep(FEW_POLLS).await;
+            assert_eq!(running(&daemon), ["a"]);
+            assert!(ids(&roster.take_probed()).contains("a"));
+        })
+        .await;
+    }
+
+    /// An unchanged answer must not restart anything: a restarted task polls
+    /// at once, so a leak here would poll on every discovery.
+    #[tokio::test(start_paused = true)]
+    async fn finding_the_same_accounts_again_changes_nothing() {
+        let roster = Roster::of(&["a"]);
+        with_roster(roster.clone(), |daemon| async move {
+            let generation = daemon.config_state().generation;
+            tokio::time::sleep(Duration::from_secs(1800)).await;
+            let polls = roster.take_probed().len();
+            assert!(
+                (9..=12).contains(&polls),
+                "{polls} polls in 1800 s at 180 s"
+            );
+            assert_eq!(daemon.config_state().generation, generation);
+        })
+        .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_clear_answer_removes_accounts() {
+        let roster = Roster::of(&["a"]);
+        with_roster(roster.clone(), |daemon| async move {
+            roster.now(Err(AuthError::Store("disk trouble".into())));
+            tokio::time::sleep(FEW_POLLS).await;
+            assert_eq!(running(&daemon), ["a"], "an unreadable store ended polling");
+            assert!(daemon.state.borrow().discovery_errors["roster"].contains("disk trouble"));
+
+            roster.now(Err(AuthError::NotLoggedIn("none".into())));
+            tokio::time::sleep(Duration::from_secs(40)).await;
+            assert!(running(&daemon).is_empty());
+        })
+        .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_new_label_is_taken_over_without_a_new_poll() {
+        let roster = Roster::of(&["a"]);
+        with_roster(roster.clone(), |daemon| async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            roster.take_probed();
+            let renamed = Account {
+                label: "home".into(),
+                ..member("a")
+            };
+            roster.now(Ok(vec![renamed.clone()]));
+            tokio::time::sleep(Duration::from_secs(40)).await;
+            assert_eq!(
+                daemon.state.borrow().accounts,
+                std::slice::from_ref(&renamed)
+            );
+            assert_eq!(daemon.state.borrow().storage.accounts().unwrap(), [renamed]);
+            assert!(roster.take_probed().is_empty());
+        })
+        .await;
     }
 }
