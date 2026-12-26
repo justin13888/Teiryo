@@ -7,6 +7,8 @@
 //! It needs the same `user:profile` scope the usage endpoint does, which also
 //! makes it the check that the token can read usage at all.
 
+use std::time::Duration;
+
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use teiryo_core::AuthError;
@@ -37,20 +39,35 @@ struct ProfileOrganization {
     uuid: String,
 }
 
+/// Waits before asking again. Failing costs the user another round through the
+/// browser, so a hiccup is not taken for an answer.
+const RETRY_AFTER: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(4)];
+
 /// The identity behind `token`.
 pub async fn identify(
     client: &reqwest::Client,
     base_url: &str,
     token: &SecretString,
 ) -> Result<Identity, AuthError> {
-    let response = client
-        .get(format!("{base_url}{PROFILE_PATH}"))
-        .bearer_auth(token.expose_secret())
-        .header("anthropic-beta", OAUTH_BETA_HEADER)
-        .header("Accept", "application/json")
-        .send()
-        .await
-        .map_err(|e| AuthError::Store(format!("asking whose login this is failed: {e}")))?;
+    let mut waits = RETRY_AFTER.into_iter();
+    let sent = loop {
+        let sent = client
+            .get(format!("{base_url}{PROFILE_PATH}"))
+            .bearer_auth(token.expose_secret())
+            .header("anthropic-beta", OAUTH_BETA_HEADER)
+            .header("Accept", "application/json")
+            .send()
+            .await;
+        let transient = sent.as_ref().map_or(true, |response| {
+            response.status().is_server_error() || response.status().as_u16() == 429
+        });
+        match waits.next() {
+            Some(wait) if transient => tokio::time::sleep(wait).await,
+            _ => break sent,
+        }
+    };
+    let response =
+        sent.map_err(|e| AuthError::Store(format!("asking whose login this is failed: {e}")))?;
     let status = response.status();
     if !status.is_success() {
         let hint = match status.as_u16() {
@@ -107,6 +124,30 @@ mod tests {
                 "{head}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_passing_failure_is_asked_again_and_a_refusal_is_not() {
+        let asked = std::sync::atomic::AtomicU32::new(0);
+        let server = serve(move |_| {
+            if asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                return (503, "", String::new());
+            }
+            let body = format!(
+                r#"{{"account":{{"uuid":"{ACCOUNT}"}},"organization":{{"uuid":"{ORG}"}}}}"#
+            );
+            (200, "", body)
+        })
+        .await;
+        let token = SecretString::from("the-token");
+        let who = identify(&reqwest::Client::new(), &server.url, &token).await;
+        assert_eq!(who.unwrap().account_id(), identity().account_id());
+        assert_eq!(server.requests().len(), 2);
+
+        let server = serve(|_| (401, "", String::new())).await;
+        let who = identify(&reqwest::Client::new(), &server.url, &token).await;
+        assert!(who.is_err());
+        assert_eq!(server.requests().len(), 1);
     }
 
     #[tokio::test]

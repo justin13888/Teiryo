@@ -189,10 +189,13 @@ impl ClaudeAdapter {
     }
 }
 
+/// How long one request may take, start to finish.
+const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+
 fn http_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .user_agent(USER_AGENT)
-        .timeout(Duration::from_secs(30))
+        .timeout(HTTP_TIMEOUT)
         .build()
         .map_err(|e| format!("building http client: {e}"))
 }
@@ -236,7 +239,7 @@ impl teiryo_core::Authenticator for ClaudeAdapter {
         let state = self.refresh_state(&account.id).await;
         let mut state = state.lock().await;
         // A login removed meanwhile takes a held renewal of it along.
-        if !path.exists() {
+        if store::is_gone(&path) {
             state.unsaved = None;
             return Err(AuthError::NotLoggedIn(format!(
                 "the login of {} was removed",
@@ -374,7 +377,7 @@ fn flush_unsaved(
         // The login was removed: the held one goes with it, rather than
         // outliving it by hours.
         Err(AuthError::NotLoggedIn(_)) => Ok(None),
-        Err(_) if !path.exists() => Ok(None),
+        Err(_) if store::is_gone(path) => Ok(None),
         Err(e) => {
             let usable = !unsaved.renewed.is_expired();
             let access = unsaved.renewed.access_token.clone();
@@ -868,6 +871,44 @@ mod refresh_tests {
         let doc = written(&path);
         assert_eq!(doc["claudeAiOauth"]["accessToken"], "new-access");
         assert_eq!(doc["claudeAiOauth"]["refreshToken"], "new-refresh");
+    }
+
+    /// A store that cannot be entered right now is not a removed login: the
+    /// held pair is the only live one, and dropping it would end the login.
+    #[tokio::test]
+    async fn a_held_renewal_survives_an_inaccessible_store() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: `geteuid` has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipped: running as root, no mode keeps it out");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = login_in(&dir);
+        std::fs::write(&path, EXPIRED).unwrap();
+        let store_dir = path.parent().unwrap().to_owned();
+        let mode = |mode| {
+            std::fs::set_permissions(&store_dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let shut = store_dir.clone();
+        let (url, hits, _) = endpoint(200, RENEWED, move || {
+            std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o000)).unwrap();
+        })
+        .await;
+        let adapter = adapter_for(&path, url);
+        let first = adapter.refresh_credential(&account(), None).await;
+        let second = adapter.refresh_credential(&account(), None).await;
+        mode(0o700);
+        assert_eq!(token(&first.unwrap()), "new-access");
+        assert!(matches!(expect_err(second), AuthError::Store(_)));
+
+        let cred = adapter.refresh_credential(&account(), None).await.unwrap();
+        assert_eq!(token(&cred), "new-access");
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "the spent token was sent");
+        assert_eq!(
+            written(&path)["claudeAiOauth"]["refreshToken"],
+            "new-refresh"
+        );
     }
 
     /// A held renewal does not outlive its login: with the file gone, the

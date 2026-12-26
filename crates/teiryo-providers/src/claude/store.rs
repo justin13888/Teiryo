@@ -21,8 +21,16 @@ use teiryo_core::{Account, AccountId, AuthError};
 use super::credentials::write_atomically;
 use super::PROVIDER_ID;
 
-/// How long to wait for another process to let go of a login's file.
-const LOCK_WAIT: Duration = Duration::from_secs(10);
+/// How long to wait for another process to let go of a login's file. Longer
+/// than the renewal request made while holding it can take: giving up sooner
+/// would throw away a sign-in the user just completed.
+const LOCK_WAIT: Duration = super::HTTP_TIMEOUT.saturating_add(Duration::from_secs(15));
+
+/// Whether a login's file is definitely not there. One that cannot be looked
+/// at (no permission, a disk error) is not gone, and must not be treated so.
+pub(crate) fn is_gone(path: &Path) -> bool {
+    matches!(path.try_exists(), Ok(false))
+}
 
 /// Who a login belongs to, as Anthropic reports it.
 ///
@@ -156,12 +164,12 @@ impl AccountStore {
 
     /// Whether `account` has a stored login.
     pub fn contains(&self, account: &AccountId) -> bool {
-        self.path(account).is_some_and(|path| path.exists())
+        self.path(account).is_some_and(|path| !is_gone(&path))
     }
 
     fn existing(&self, account: &AccountId) -> Result<PathBuf, AuthError> {
         self.path(account)
-            .filter(|path| path.exists())
+            .filter(|path| !is_gone(path))
             .ok_or_else(|| AuthError::NotLoggedIn(format!("no stored login for {account}")))
     }
 

@@ -58,7 +58,15 @@ fn hides_the_login(name: &OsStr) -> bool {
     let Some(name) = name.to_str() else {
         return false;
     };
-    name == "CLAUDECODE"
+    // The two exact names: where to keep credentials instead of in
+    // `CLAUDE_CONFIG_DIR`, which would be the user's own login, and another
+    // server to sign in to.
+    [
+        "CLAUDECODE",
+        "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+        "CLAUDE_CODE_CUSTOM_OAUTH_URL",
+    ]
+    .contains(&name)
         || ["ANTHROPIC_", "CLAUDE_CODE_OAUTH_", "CLAUDE_CODE_USE_"]
             .iter()
             .any(|prefix| name.starts_with(prefix))
@@ -389,6 +397,8 @@ mod tests {
     fn variables_that_hide_the_login_are_dropped_and_others_kept() {
         for name in [
             "CLAUDECODE",
+            "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+            "CLAUDE_CODE_CUSTOM_OAUTH_URL",
             "ANTHROPIC_API_KEY",
             "ANTHROPIC_AUTH_TOKEN",
             "CLAUDE_CODE_OAUTH_TOKEN",
