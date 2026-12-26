@@ -17,9 +17,11 @@ mod test_server;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use secrecy::{ExposeSecret, SecretString};
 use teiryo_core::{
     Account, AccountId, AuthError, BarStyle, Credential, ParseError, ProbeError, Prober,
@@ -30,6 +32,7 @@ use tokio::sync::Mutex;
 
 pub use parser::ASSUMED_SCHEMA;
 pub use refresh::DEFAULT_TOKEN_URL;
+use store::{lock_path, AccountStore, FileLock};
 
 /// Stable provider id.
 pub const PROVIDER_ID: &str = "claude";
@@ -46,8 +49,9 @@ const OAUTH_BETA_HEADER: &str = "oauth-2025-04-20";
 /// User agent mirroring the real Claude Code CLI.
 const USER_AGENT: &str = "claude-cli/1.0.0 (external, cli)";
 
-/// Env var overriding the credentials file path (mainly for tests/config).
-pub const ENV_CREDENTIALS_PATH: &str = "TEIRYO_CLAUDE_CREDENTIALS";
+/// Env var overriding the directory the logins are stored in (mainly for
+/// tests).
+pub const ENV_ACCOUNTS_DIR: &str = "TEIRYO_CLAUDE_ACCOUNTS";
 
 /// Env var overriding the API base URL (mainly for tests/config).
 pub const ENV_BASE_URL: &str = "TEIRYO_CLAUDE_BASE_URL";
@@ -55,26 +59,19 @@ pub const ENV_BASE_URL: &str = "TEIRYO_CLAUDE_BASE_URL";
 /// Env var overriding the OAuth token endpoint (mainly for tests).
 pub const ENV_TOKEN_URL: &str = "TEIRYO_CLAUDE_TOKEN_URL";
 
-/// How long a refresh waits for another teiryod process to finish its own
-/// refresh of the same credentials file before giving up for this attempt.
-const REFRESH_LOCK_WAIT: Duration = Duration::from_secs(10);
-
-/// Claude subscription adapter: discovers the local Claude Code login,
-/// renews it when its access token has expired, probes the OAuth usage
-/// endpoint, and parses headroom percentages.
+/// Claude subscription adapter: polls every account in teiryo's own
+/// [`AccountStore`], renewing each login when its access token has expired,
+/// and parses the usage endpoint's headroom percentages.
 pub struct ClaudeAdapter {
-    credentials_path: PathBuf,
-    /// Read the macOS Keychain when `credentials_path` does not exist. Only
-    /// for the default path: a path someone named explicitly is the one they
-    /// meant, and silently reading a different store would hide a typo.
-    keychain_fallback: bool,
+    store: AccountStore,
     base_url: String,
     /// Where expired tokens are renewed.
     token_url: String,
-    /// Serializes refreshes inside this process: two accounts, or a manual
-    /// poll racing a scheduled one, must not both spend the same refresh
-    /// token. Across processes the lock file does the same job.
-    refresh_lock: Mutex<RefreshState>,
+    /// What is remembered of each account's renewals. The lock inside
+    /// serializes one account's: a manual poll racing a scheduled one must not
+    /// spend the same refresh token twice. Accounts do not wait for each
+    /// other. Across processes the lock file does the same job.
+    refreshes: Mutex<HashMap<AccountId, Arc<Mutex<RefreshState>>>>,
     /// One persistent HTTP client per account — separate accounts must not
     /// share a connection pool; reuse across probes keeps connection fidelity.
     clients: Mutex<HashMap<AccountId, reqwest::Client>>,
@@ -87,36 +84,39 @@ struct RefreshState {
     /// can never succeed, so it is not sent again; a new login replaces the
     /// token in the file and lifts this by no longer matching it.
     rejected: Option<SecretString>,
-    /// The client token-endpoint requests go through, built on first use.
-    client: Option<reqwest::Client>,
     /// The access token teiryo itself was last issued. A provider that
     /// refuses even that one is not answered by rotating again — that would
-    /// spend a refresh token, and rewrite Claude Code's file, on every poll.
+    /// spend a refresh token on every poll.
     issued: Option<SecretString>,
     /// A renewal the server granted but that could not be written back. The
     /// refresh token it spent is dead, so this pair is the login now: it is
     /// polled with, and written back as soon as the file can be written.
     unsaved: Option<Unsaved>,
+    /// No renewal before this: the token endpoint's own `Retry-After`. Kept
+    /// here so that a poll asked for by hand honors it too.
+    wait_until: Option<DateTime<Utc>>,
 }
 
-/// A granted renewal not yet written into the credentials file.
+/// A granted renewal not yet written into the login's file.
 struct Unsaved {
     renewed: credentials::Renewed,
     /// The refresh token the renewal spent, which the file still holds.
     spent: SecretString,
 }
 
-/// Where an adapter reads credentials from on a given call.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CredentialSource {
-    File,
-    Keychain,
-}
-
-/// Whether the Keychain may stand in for a missing credentials file: on
-/// macOS, and only when no `TEIRYO_CLAUDE_CREDENTIALS` path was given.
-fn keychain_fallback_for(overridden: Option<&std::path::Path>) -> bool {
-    cfg!(target_os = "macos") && overridden.is_none()
+/// Where the logins are stored: `accounts/claude` in teiryo's data directory,
+/// or [`ENV_ACCOUNTS_DIR`]. A debug build's data directory is its own, so it
+/// never shares a login with the installed daemon.
+fn default_accounts_dir() -> PathBuf {
+    std::env::var_os(ENV_ACCOUNTS_DIR).map_or_else(
+        || {
+            teiryo_core::paths::data_dir()
+                .unwrap_or_default()
+                .join("accounts")
+                .join(PROVIDER_ID)
+        },
+        PathBuf::from,
+    )
 }
 
 impl Default for ClaudeAdapter {
@@ -128,32 +128,20 @@ impl Default for ClaudeAdapter {
 impl ClaudeAdapter {
     /// Adapter with default paths, honoring the `TEIRYO_CLAUDE_*` env
     /// overrides.
-    ///
-    /// On macOS, with no `TEIRYO_CLAUDE_CREDENTIALS` override, credentials
-    /// come from `~/.claude/.credentials.json` when it exists and from the
-    /// login Keychain otherwise — where Claude Code keeps them by default.
     pub fn new() -> Self {
-        let overridden = std::env::var_os(ENV_CREDENTIALS_PATH).map(PathBuf::from);
-        let keychain_fallback = keychain_fallback_for(overridden.as_deref());
-        let credentials_path = overridden.unwrap_or_else(credentials::default_path);
         let base_url = std::env::var(ENV_BASE_URL).unwrap_or_else(|_| DEFAULT_BASE_URL.to_owned());
         let token_url =
             std::env::var(ENV_TOKEN_URL).unwrap_or_else(|_| DEFAULT_TOKEN_URL.to_owned());
-        Self {
-            keychain_fallback,
-            ..Self::with_config(credentials_path, base_url).with_token_url(token_url)
-        }
+        Self::with_config(default_accounts_dir(), base_url).with_token_url(token_url)
     }
 
-    /// Adapter with explicit credentials path and API base URL. Reads that
-    /// file only, never the Keychain.
-    pub fn with_config(credentials_path: PathBuf, base_url: String) -> Self {
+    /// Adapter with an explicit login directory and API base URL.
+    pub fn with_config(accounts_dir: PathBuf, base_url: String) -> Self {
         Self {
-            credentials_path,
-            keychain_fallback: false,
+            store: AccountStore::new(accounts_dir),
             base_url,
             token_url: DEFAULT_TOKEN_URL.to_owned(),
-            refresh_lock: Mutex::new(RefreshState::default()),
+            refreshes: Mutex::new(HashMap::new()),
             clients: Mutex::new(HashMap::new()),
         }
     }
@@ -165,23 +153,28 @@ impl ClaudeAdapter {
         self
     }
 
-    /// Load the current credentials from wherever this adapter reads them.
-    /// Decided per call: a credentials file that appears later wins from then
-    /// on, as it does for Claude Code itself.
-    async fn load_credentials(&self) -> Result<credentials::ClaudeCredentials, AuthError> {
-        match self.credential_source() {
-            CredentialSource::Keychain => credentials::load_keychain().await,
-            CredentialSource::File => credentials::load(&self.credentials_path),
-        }
+    /// The logins this adapter polls with.
+    pub fn store(&self) -> &AccountStore {
+        &self.store
     }
 
-    /// Which store [`Self::load_credentials`] reads right now.
-    fn credential_source(&self) -> CredentialSource {
-        if self.keychain_fallback && !self.credentials_path.exists() {
-            CredentialSource::Keychain
-        } else {
-            CredentialSource::File
-        }
+    /// Sign in to an account and store its login; see [`login::sign_in`].
+    pub async fn sign_in(&self, request: login::SignIn) -> Result<login::SignedIn, AuthError> {
+        let client = http_client().map_err(AuthError::Store)?;
+        login::sign_in(&self.store, &client, &self.base_url, request).await
+    }
+
+    /// The file holding `account`'s login.
+    fn login_path(&self, account: &Account) -> Result<PathBuf, AuthError> {
+        self.store
+            .path(&account.id)
+            .ok_or_else(|| AuthError::NotLoggedIn(format!("{} is not a login's id", account.id)))
+    }
+
+    /// What is remembered of `account`'s renewals.
+    async fn refresh_state(&self, account: &AccountId) -> Arc<Mutex<RefreshState>> {
+        let mut states = self.refreshes.lock().await;
+        states.entry(account.clone()).or_default().clone()
     }
 
     /// The persistent client for `account`, built on first use.
@@ -190,32 +183,37 @@ impl ClaudeAdapter {
         if let Some(client) = clients.get(account) {
             return Ok(client.clone());
         }
-        let client = reqwest::Client::builder()
-            .user_agent(USER_AGENT)
-            .timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|e| ProbeError::Network(format!("building http client: {e}")))?;
+        let client = http_client().map_err(ProbeError::Network)?;
         clients.insert(account.clone(), client.clone());
         Ok(client)
     }
 }
 
+fn http_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| format!("building http client: {e}"))
+}
+
 #[async_trait]
 impl teiryo_core::Authenticator for ClaudeAdapter {
     async fn discover_accounts(&self) -> Result<Vec<Account>, AuthError> {
-        self.load_credentials().await?;
-        Ok(vec![Account {
-            id: AccountId::from("claude:default"),
-            provider: PROVIDER_ID.to_owned(),
-            label: "default".to_owned(),
-        }])
+        let accounts = self.store.list()?;
+        if accounts.is_empty() {
+            return Err(AuthError::NotLoggedIn(
+                "no Claude account yet; run `teiryod account add`".into(),
+            ));
+        }
+        Ok(accounts)
     }
 
-    async fn credential_for(&self, _account: &Account) -> Result<Credential, AuthError> {
-        let creds = self.load_credentials().await?;
+    async fn credential_for(&self, account: &Account) -> Result<Credential, AuthError> {
+        let creds = credentials::load(&self.login_path(account)?)?;
         if creds.is_expired() {
             return Err(AuthError::Expired(
-                "Claude Code access token is past its expiry; run `claude` to refresh".into(),
+                "the Claude access token is past its expiry".into(),
             ));
         }
         Ok(Credential::OAuthToken(creds.access_token))
@@ -223,28 +221,33 @@ impl teiryo_core::Authenticator for ClaudeAdapter {
 
     async fn refresh_credential(
         &self,
-        _account: &Account,
+        account: &Account,
         rejected: Option<&Credential>,
     ) -> Result<Credential, AuthError> {
-        // The Keychain is read, never written, so a Keychain login cannot be
-        // renewed: the error that asked for a renewal stands, with its remedy.
-        if self.credential_source() == CredentialSource::Keychain {
-            return Err(AuthError::RefreshUnsupported);
-        }
+        let path = self.login_path(account)?;
         let rejected = match rejected {
             Some(Credential::OAuthToken(token)) => Some(token),
             _ => None,
         };
-        let mut state = self.refresh_lock.lock().await;
-        let _flock = FileLock::acquire(&lock_path(&self.credentials_path)).await?;
+        let state = self.refresh_state(&account.id).await;
+        let mut state = state.lock().await;
+        // A login removed meanwhile takes a held renewal of it along.
+        if !path.exists() {
+            state.unsaved = None;
+            return Err(AuthError::NotLoggedIn(format!(
+                "the login of {} was removed",
+                account.id
+            )));
+        }
+        let _flock = FileLock::acquire(&lock_path(&path)).await?;
 
-        // Read under the lock: Claude Code, or another teiryod, may have
-        // renewed the login since the caller's read. Using that is free;
-        // rotating again would be a second spend of a token for nothing.
-        if let Some(cred) = self.flush_unsaved(&mut state)? {
+        // Read under the lock: `teiryod account add` may have replaced the
+        // login since the caller's read. Using that is free; rotating again
+        // would be a second spend of a token for nothing.
+        if let Some(cred) = flush_unsaved(&path, &mut state)? {
             return Ok(cred);
         }
-        let current = credentials::load(&self.credentials_path)?;
+        let current = credentials::load(&path)?;
         let was_rejected =
             rejected.is_some_and(|r| r.expose_secret() == current.access_token.expose_secret());
         if !current.is_expired() && !was_rejected {
@@ -254,15 +257,18 @@ impl teiryo_core::Authenticator for ClaudeAdapter {
             if refused.expose_secret() == issued.expose_secret() {
                 return Err(AuthError::Expired(
                     "the provider refused the access token teiryo last renewed, so renewing \
-                     again would not help; run `claude` to log in again"
+                     again would not help; run `teiryod account add` to sign in again"
                         .into(),
                 ));
             }
         }
+        if let Some(until) = state.wait_until.filter(|until| Utc::now() < *until) {
+            return Err(rate_limited(until));
+        }
         let Some(refresh_token) = current.refresh_token else {
             return Err(AuthError::Expired(
-                "Claude Code access token is past its expiry and the credentials file holds \
-                 no refresh token; run `claude` to log in again"
+                "the Claude access token is past its expiry and the login has no refresh \
+                 token; run `teiryod account add` to sign in again"
                     .into(),
             ));
         };
@@ -273,52 +279,56 @@ impl teiryo_core::Authenticator for ClaudeAdapter {
         {
             return Err(AuthError::Expired(
                 "the Claude login could not be renewed earlier and has not changed since; \
-                 run `claude` to log in again"
+                 run `teiryod account add` to sign in again"
                     .into(),
             ));
         }
-        let client = match &state.client {
-            Some(client) => client.clone(),
-            None => {
-                let client = reqwest::Client::builder()
-                    .user_agent(USER_AGENT)
-                    .timeout(Duration::from_secs(30))
-                    .build()
-                    .map_err(|e| AuthError::Store(format!("building http client: {e}")))?;
-                state.client = Some(client.clone());
-                client
-            }
-        };
+        // The account's own client, as its probes use: accounts never share a
+        // connection.
+        let client = self
+            .client_for(&account.id)
+            .await
+            .map_err(|e| AuthError::Store(e.to_string()))?;
         let renewed = match refresh::exchange(&client, &self.token_url, &refresh_token).await {
             Ok(renewed) => renewed,
             Err(refresh::Failure::Rejected(message)) => {
                 state.rejected = Some(refresh_token);
                 return Err(AuthError::Expired(message));
             }
+            Err(refresh::Failure::RateLimited(Some(wait))) => {
+                let until = Utc::now() + wait;
+                state.wait_until = Some(until);
+                return Err(rate_limited(until));
+            }
+            Err(refresh::Failure::RateLimited(None)) => {
+                return Err(AuthError::Store(
+                    "the token endpoint is rate limiting".into(),
+                ))
+            }
             Err(refresh::Failure::Transient(message)) => return Err(AuthError::Store(message)),
         };
         state.issued = Some(renewed.access_token.clone());
         let access = renewed.access_token.clone();
-        match credentials::store_renewed(&self.credentials_path, &renewed, &refresh_token) {
+        match credentials::store_renewed(&path, &renewed, &refresh_token) {
             Ok(credentials::Stored::Written) => tracing::info!(
-                path = %self.credentials_path.display(),
-                expires_in_secs = (renewed.expires_at_ms - chrono::Utc::now().timestamp_millis()) / 1000,
-                "renewed the Claude access token and wrote it back"
+                account = %account.id,
+                expires_in_secs = (renewed.expires_at_ms - Utc::now().timestamp_millis()) / 1000,
+                "renewed the Claude access token"
             ),
-            // The token we hold is valid either way; only the file's pair is
-            // Claude Code's to keep.
+            // The token we hold is valid either way; the newer login's is the
+            // one to go on with.
             Ok(credentials::Stored::Superseded) => tracing::warn!(
-                path = %self.credentials_path.display(),
-                "the Claude login was renewed elsewhere while teiryo renewed it; kept the file's"
+                account = %account.id,
+                "the Claude login was replaced while teiryo renewed it; kept the new one"
             ),
             // The server already spent the old refresh token: dropping this
             // pair would leave nobody holding a working login. Keep it, poll
             // with it, and write it back on the next renewal attempt.
             Err(e) => {
                 tracing::error!(
-                    path = %self.credentials_path.display(),
+                    account = %account.id,
                     error = %e,
-                    "renewed the Claude login but could not write it back; holding it until the file can be written"
+                    "renewed the Claude login but could not store it; holding it until the file can be written"
                 );
                 state.unsaved = Some(Unsaved {
                     renewed,
@@ -330,93 +340,46 @@ impl teiryo_core::Authenticator for ClaudeAdapter {
     }
 }
 
-impl ClaudeAdapter {
-    /// Retry writing back a renewal that could not be saved. `Some` is the
-    /// credential to use now: the held pair, still unsaved but valid. `None`
-    /// means nothing is held any more (written, or superseded by a newer
-    /// login in the file) and the caller reads the file as usual.
-    fn flush_unsaved(&self, state: &mut RefreshState) -> Result<Option<Credential>, AuthError> {
-        let Some(unsaved) = state.unsaved.take() else {
-            return Ok(None);
-        };
-        match credentials::store_renewed(&self.credentials_path, &unsaved.renewed, &unsaved.spent) {
-            Ok(credentials::Stored::Written) => {
-                tracing::info!(
-                    path = %self.credentials_path.display(),
-                    "wrote back the Claude login renewed earlier"
-                );
-                Ok(None)
-            }
-            Ok(credentials::Stored::Superseded) => Ok(None),
-            // The user logged out (file or section gone): the held login goes
-            // with it, rather than outliving the logout by hours.
-            Err(AuthError::NotLoggedIn(_)) => Ok(None),
-            Err(_) if !self.credentials_path.exists() => Ok(None),
-            Err(e) => {
-                let usable = chrono::Utc::now().timestamp_millis() < unsaved.renewed.expires_at_ms;
-                let access = unsaved.renewed.access_token.clone();
-                state.unsaved = Some(unsaved);
-                if usable {
-                    Ok(Some(Credential::OAuthToken(access)))
-                } else {
-                    Err(e)
-                }
-            }
+/// What a renewal held back by the token endpoint's `Retry-After` reports. It
+/// names the instant rather than the time left, so repeats read the same and
+/// are logged once.
+fn rate_limited(until: DateTime<Utc>) -> AuthError {
+    AuthError::Store(format!(
+        "the token endpoint is rate limiting; it asked for no renewal before {}",
+        until.format("%Y-%m-%d %H:%M:%S UTC")
+    ))
+}
+
+/// Retry storing a renewal that could not be saved. `Some` is the credential
+/// to use now: the held pair, still unsaved but valid. `None` means nothing is
+/// held any more (written, or superseded by a newer login in the file) and the
+/// caller reads the file as usual.
+fn flush_unsaved(
+    path: &std::path::Path,
+    state: &mut RefreshState,
+) -> Result<Option<Credential>, AuthError> {
+    let Some(unsaved) = state.unsaved.take() else {
+        return Ok(None);
+    };
+    match credentials::store_renewed(path, &unsaved.renewed, &unsaved.spent) {
+        Ok(credentials::Stored::Written) => {
+            tracing::info!(path = %path.display(), "stored the Claude login renewed earlier");
+            Ok(None)
         }
-    }
-}
-
-/// The lock file serializing refreshes of `credentials` across processes —
-/// a development daemon and the installed one may share one login.
-fn lock_path(credentials: &std::path::Path) -> PathBuf {
-    let mut name = credentials
-        .file_name()
-        .map(std::ffi::OsStr::to_os_string)
-        .unwrap_or_default();
-    name.push(".teiryo.lock");
-    credentials.with_file_name(name)
-}
-
-/// An exclusive `flock`, released when dropped.
-struct FileLock {
-    _file: std::fs::File,
-}
-
-impl FileLock {
-    /// Take the lock at `path`, polling rather than blocking: the daemon runs
-    /// on one thread, and a blocking `flock` would stall every client.
-    async fn acquire(path: &std::path::Path) -> Result<Self, AuthError> {
-        use std::os::fd::AsRawFd;
-        use std::os::unix::fs::OpenOptionsExt;
-
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(path)
-            .map_err(|e| AuthError::Store(format!("opening {}: {e}", path.display())))?;
-        let deadline = tokio::time::Instant::now() + REFRESH_LOCK_WAIT;
-        loop {
-            // SAFETY: `file` owns a valid descriptor for the whole call.
-            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-                return Ok(Self { _file: file });
+        Ok(credentials::Stored::Superseded) => Ok(None),
+        // The login was removed: the held one goes with it, rather than
+        // outliving it by hours.
+        Err(AuthError::NotLoggedIn(_)) => Ok(None),
+        Err(_) if !path.exists() => Ok(None),
+        Err(e) => {
+            let usable = !unsaved.renewed.is_expired();
+            let access = unsaved.renewed.access_token.clone();
+            state.unsaved = Some(unsaved);
+            if usable {
+                Ok(Some(Credential::OAuthToken(access)))
+            } else {
+                Err(e)
             }
-            let err = std::io::Error::last_os_error();
-            if err.kind() != std::io::ErrorKind::WouldBlock {
-                return Err(AuthError::Store(format!(
-                    "locking {}: {err}",
-                    path.display()
-                )));
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return Err(AuthError::Store(format!(
-                    "another teiryod has been renewing the Claude login for over {}s",
-                    REFRESH_LOCK_WAIT.as_secs()
-                )));
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
 }
@@ -513,71 +476,6 @@ impl ProviderAdapter for ClaudeAdapter {
 mod tests {
     use super::*;
 
-    const VALID: &str =
-        r#"{"claudeAiOauth":{"accessToken":"fake-token-for-test","expiresAt":99999999999999}}"#;
-
-    /// An adapter as `new()` builds it on macOS with no override, pointed at
-    /// `path`, so the fallback is exercised on every platform.
-    fn with_fallback(path: PathBuf) -> ClaudeAdapter {
-        ClaudeAdapter {
-            keychain_fallback: true,
-            ..ClaudeAdapter::with_config(path, String::new())
-        }
-    }
-
-    #[tokio::test]
-    async fn an_existing_file_is_read_even_with_the_keychain_fallback() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(".credentials.json");
-        std::fs::write(&path, VALID).unwrap();
-        let adapter = with_fallback(path);
-        assert_eq!(adapter.credential_source(), CredentialSource::File);
-        let creds = adapter.load_credentials().await;
-        assert!(
-            matches!(&creds, Ok(c) if c.access_token.expose_secret() == "fake-token-for-test"),
-            "the file's credentials are the ones loaded"
-        );
-    }
-
-    /// Falsifier for the test above: the fallback does select the Keychain
-    /// when the file is missing.
-    #[test]
-    fn a_missing_file_with_the_fallback_selects_the_keychain() {
-        let dir = tempfile::tempdir().unwrap();
-        let adapter = with_fallback(dir.path().join("missing.json"));
-        assert_eq!(adapter.credential_source(), CredentialSource::Keychain);
-    }
-
-    /// The source is decided per call: a file that appears later wins.
-    #[test]
-    fn a_file_that_appears_later_replaces_the_keychain() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(".credentials.json");
-        let adapter = with_fallback(path.clone());
-        assert_eq!(adapter.credential_source(), CredentialSource::Keychain);
-        std::fs::write(&path, VALID).unwrap();
-        assert_eq!(adapter.credential_source(), CredentialSource::File);
-    }
-
-    #[tokio::test]
-    async fn with_config_never_falls_back_to_the_keychain() {
-        let dir = tempfile::tempdir().unwrap();
-        let adapter = ClaudeAdapter::with_config(dir.path().join("missing.json"), String::new());
-        assert_eq!(adapter.credential_source(), CredentialSource::File);
-        assert!(matches!(
-            adapter.load_credentials().await,
-            Err(AuthError::NotLoggedIn(_))
-        ));
-    }
-
-    #[test]
-    fn an_explicit_credentials_path_disables_the_keychain_fallback() {
-        assert!(!keychain_fallback_for(Some(std::path::Path::new(
-            "/explicit/.credentials.json"
-        ))));
-        assert_eq!(keychain_fallback_for(None), cfg!(target_os = "macos"));
-    }
-
     #[test]
     fn render_hint_flags_hard_block() {
         let adapter = ClaudeAdapter::with_config(PathBuf::from("/nonexistent"), String::new());
@@ -625,8 +523,9 @@ mod refresh_tests {
     use std::sync::Arc;
 
     use teiryo_core::Authenticator;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    use super::store::tests::{identity, ACCOUNT, ORG};
+    use super::test_server::serve;
     use super::*;
 
     /// An access token that expired long ago, a refresh token, and fields
@@ -638,10 +537,17 @@ mod refresh_tests {
 
     fn account() -> Account {
         Account {
-            id: AccountId::from("claude:default"),
+            id: identity().account_id(),
             provider: PROVIDER_ID.into(),
             label: "default".into(),
         }
+    }
+
+    /// Where `dir`, used as the store, keeps [`account`]'s login.
+    fn login_in(dir: &tempfile::TempDir) -> PathBuf {
+        AccountStore::new(dir.path().to_path_buf())
+            .path(&account().id)
+            .unwrap()
     }
 
     fn token(cred: &Credential) -> &str {
@@ -658,65 +564,30 @@ mod refresh_tests {
         }
     }
 
-    /// A one-route HTTP server answering every request with `status` and
-    /// `body`, after running `before_reply` (which may tamper with the file).
-    /// Returns the URL, a request counter, and the last request body seen.
+    /// A token endpoint answering every request with `status` and `body`,
+    /// after running `before_reply` (which may tamper with the file). Returns
+    /// its URL, a request counter, and the last request body seen.
     async fn endpoint(
         status: u16,
         body: &'static str,
         before_reply: impl Fn() + Send + Sync + 'static,
     ) -> (String, Arc<AtomicUsize>, Arc<std::sync::Mutex<String>>) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/v1/oauth/token", listener.local_addr().unwrap());
         let hits = Arc::new(AtomicUsize::new(0));
         let seen = Arc::new(std::sync::Mutex::new(String::new()));
         let (h, s) = (hits.clone(), seen.clone());
-        let before_reply = Arc::new(before_reply);
-        tokio::spawn(async move {
-            loop {
-                let Ok((mut sock, _)) = listener.accept().await else {
-                    return;
-                };
-                h.fetch_add(1, Ordering::SeqCst);
-                let mut buf = Vec::new();
-                let mut chunk = [0u8; 4096];
-                // Read the head, then exactly Content-Length more bytes.
-                let request = loop {
-                    let n = sock.read(&mut chunk).await.unwrap();
-                    buf.extend_from_slice(&chunk[..n]);
-                    let text = String::from_utf8_lossy(&buf).into_owned();
-                    if let Some(end) = text.find("\r\n\r\n") {
-                        let len = text[..end]
-                            .lines()
-                            .find_map(|l| {
-                                let (k, v) = l.split_once(':')?;
-                                k.eq_ignore_ascii_case("content-length")
-                                    .then(|| v.trim().parse::<usize>().ok())?
-                            })
-                            .unwrap_or(0);
-                        if buf.len() >= end + 4 + len {
-                            break text[end + 4..end + 4 + len].to_owned();
-                        }
-                    }
-                    if n == 0 {
-                        break String::new();
-                    }
-                };
-                *s.lock().unwrap() = request;
-                before_reply();
-                let reply = format!(
-                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                sock.write_all(reply.as_bytes()).await.unwrap();
-                let _ = sock.shutdown().await;
-            }
-        });
-        (url, hits, seen)
+        let server = serve(move |request| {
+            h.fetch_add(1, Ordering::SeqCst);
+            *s.lock().unwrap() = request.body.clone();
+            before_reply();
+            (status, "", body.to_owned())
+        })
+        .await;
+        (format!("{}/v1/oauth/token", server.url), hits, seen)
     }
 
     fn adapter_for(path: &std::path::Path, token_url: String) -> ClaudeAdapter {
-        ClaudeAdapter::with_config(path.to_path_buf(), String::new()).with_token_url(token_url)
+        ClaudeAdapter::with_config(path.parent().unwrap().to_path_buf(), String::new())
+            .with_token_url(token_url)
     }
 
     fn written(path: &std::path::Path) -> serde_json::Value {
@@ -727,7 +598,7 @@ mod refresh_tests {
     async fn an_expired_token_is_renewed_and_written_back_with_every_other_field_kept() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(".credentials.json");
+        let path = login_in(&dir);
         std::fs::write(&path, EXPIRED).unwrap();
         let inode_before = std::fs::metadata(&path).unwrap().ino();
         let (url, hits, seen) = endpoint(200, RENEWED, || {}).await;
@@ -780,7 +651,7 @@ mod refresh_tests {
     #[tokio::test]
     async fn a_reply_without_a_refresh_token_keeps_the_old_one() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(".credentials.json");
+        let path = login_in(&dir);
         std::fs::write(&path, EXPIRED).unwrap();
         let (url, _, _) = endpoint(
             200,
@@ -798,12 +669,12 @@ mod refresh_tests {
         );
     }
 
-    /// A login that became usable since the caller looked — Claude Code ran —
+    /// A login that became usable since the caller looked — signed in again —
     /// is handed back as is: refreshing it would spend a token for nothing.
     #[tokio::test]
     async fn a_usable_stored_token_is_returned_without_a_request() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(".credentials.json");
+        let path = login_in(&dir);
         std::fs::write(
             &path,
             r#"{"claudeAiOauth":{"accessToken":"fresh","refreshToken":"r","expiresAt":99999999999999}}"#,
@@ -823,7 +694,7 @@ mod refresh_tests {
     #[tokio::test]
     async fn a_token_the_provider_rejected_is_renewed_even_before_its_expiry() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(".credentials.json");
+        let path = login_in(&dir);
         std::fs::write(
             &path,
             r#"{"claudeAiOauth":{"accessToken":"refused","refreshToken":"old-refresh","expiresAt":99999999999999}}"#,
@@ -844,7 +715,7 @@ mod refresh_tests {
     #[tokio::test]
     async fn a_rejected_refresh_token_is_not_sent_again_until_the_login_changes() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(".credentials.json");
+        let path = login_in(&dir);
         std::fs::write(&path, EXPIRED).unwrap();
         let (url, hits, _) = endpoint(400, r#"{"error":"invalid_grant"}"#, || {}).await;
         let adapter = adapter_for(&path, url);
@@ -854,7 +725,7 @@ mod refresh_tests {
             panic!("a refused refresh token is an expired login, got {first:?}");
         };
         assert!(message.contains("invalid_grant"), "{message}");
-        assert!(message.contains("run `claude`"), "{message}");
+        assert!(message.contains("teiryod account add"), "{message}");
         let again = expect_err(adapter.refresh_credential(&account(), None).await);
         assert!(matches!(again, AuthError::Expired(_)), "got {again:?}");
         assert_eq!(
@@ -874,7 +745,7 @@ mod refresh_tests {
     #[tokio::test]
     async fn a_server_error_is_transient_and_leaves_the_file_alone() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(".credentials.json");
+        let path = login_in(&dir);
         std::fs::write(&path, EXPIRED).unwrap();
         let (url, hits, _) = endpoint(503, "{}", || {}).await;
         let adapter = adapter_for(&path, url);
@@ -889,17 +760,16 @@ mod refresh_tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), EXPIRED);
     }
 
-    /// Claude Code renewing the login while teiryo's own renewal is in flight
-    /// wins: its pair stays in the file, and teiryo still polls with the token
+    /// A sign-in that lands while a renewal is in flight wins: its pair stays in the file, and teiryo still polls with the token
     /// it was issued.
     #[tokio::test]
     async fn a_login_renewed_elsewhere_meanwhile_is_left_in_place() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(".credentials.json");
+        let path = login_in(&dir);
         std::fs::write(&path, EXPIRED).unwrap();
         let theirs = EXPIRED
-            .replace("old-refresh", "claude-code-refresh")
-            .replace("old-access", "claude-code-access");
+            .replace("old-refresh", "relogin-refresh")
+            .replace("old-access", "relogin-access");
         let (p, t) = (path.clone(), theirs.clone());
         let (url, _, _) = endpoint(200, RENEWED, move || std::fs::write(&p, &t).unwrap()).await;
         let cred = adapter_for(&path, url)
@@ -913,7 +783,7 @@ mod refresh_tests {
     #[tokio::test]
     async fn a_file_without_a_refresh_token_is_expired_without_a_request() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(".credentials.json");
+        let path = login_in(&dir);
         std::fs::write(
             &path,
             r#"{"claudeAiOauth":{"accessToken":"a","expiresAt":1}}"#,
@@ -929,27 +799,13 @@ mod refresh_tests {
         assert_eq!(hits.load(Ordering::SeqCst), 0);
     }
 
-    /// The Keychain is read, never written: a Keychain login is not renewed.
-    #[tokio::test]
-    async fn a_keychain_login_is_not_renewed() {
-        let dir = tempfile::tempdir().unwrap();
-        let (url, hits, _) = endpoint(200, RENEWED, || {}).await;
-        let adapter = ClaudeAdapter {
-            keychain_fallback: true,
-            ..adapter_for(&dir.path().join("missing.json"), url)
-        };
-        let err = expect_err(adapter.refresh_credential(&account(), None).await);
-        assert!(matches!(err, AuthError::RefreshUnsupported), "got {err:?}");
-        assert_eq!(hits.load(Ordering::SeqCst), 0);
-    }
-
     /// A provider that refuses even the token teiryo was just issued is not
-    /// answered with another rotation: that would rewrite Claude Code's file
-    /// and spend a refresh token on every poll, forever.
+    /// answered with another rotation: that would spend a refresh token on
+    /// every poll, forever.
     #[tokio::test]
     async fn a_refused_freshly_issued_token_is_not_rotated_again() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(".credentials.json");
+        let path = login_in(&dir);
         std::fs::write(&path, EXPIRED).unwrap();
         let (url, hits, _) = endpoint(200, RENEWED, || {}).await;
         let adapter = adapter_for(&path, url);
@@ -983,7 +839,7 @@ mod refresh_tests {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(".credentials.json");
+        let path = login_in(&dir);
         std::fs::write(&path, EXPIRED).unwrap();
         let (url, hits, _) = endpoint(200, RENEWED, || {}).await;
         let adapter = adapter_for(&path, url);
@@ -1010,24 +866,26 @@ mod refresh_tests {
         assert_eq!(doc["claudeAiOauth"]["refreshToken"], "new-refresh");
     }
 
-    /// A held renewal does not outlive a logout: with the file gone, the
+    /// A held renewal does not outlive its login: with the file gone, the
     /// adapter reports no login instead of polling on with the held token.
     #[tokio::test]
-    async fn a_held_renewal_is_dropped_when_the_user_logs_out() {
+    async fn a_held_renewal_is_dropped_when_the_login_is_removed() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(".credentials.json");
+        let path = login_in(&dir);
         let adapter = adapter_for(&path, String::new());
-        adapter.refresh_lock.lock().await.unsaved = Some(Unsaved {
+        let state = adapter.refresh_state(&account().id).await;
+        state.lock().await.unsaved = Some(Unsaved {
             renewed: credentials::Renewed {
                 access_token: SecretString::from("held"),
                 refresh_token: None,
                 expires_at_ms: i64::MAX,
+                login_ends_at_ms: None,
             },
             spent: SecretString::from("old-refresh"),
         });
         let err = expect_err(adapter.refresh_credential(&account(), None).await);
         assert!(matches!(err, AuthError::NotLoggedIn(_)), "got {err:?}");
-        assert!(adapter.refresh_lock.lock().await.unsaved.is_none());
+        assert!(state.lock().await.unsaved.is_none());
     }
 
     /// The falsifier for the bare-403 case: a 403 the authorization server
@@ -1035,7 +893,7 @@ mod refresh_tests {
     #[tokio::test]
     async fn a_403_with_an_oauth_error_is_a_refusal() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(".credentials.json");
+        let path = login_in(&dir);
         std::fs::write(&path, EXPIRED).unwrap();
         let (url, hits, _) = endpoint(403, r#"{"error":"invalid_grant"}"#, || {}).await;
         let adapter = adapter_for(&path, url);
@@ -1050,7 +908,7 @@ mod refresh_tests {
     #[tokio::test]
     async fn a_bare_403_is_transient() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(".credentials.json");
+        let path = login_in(&dir);
         std::fs::write(&path, EXPIRED).unwrap();
         let (url, hits, _) = endpoint(403, "<html>blocked</html>", || {}).await;
         let adapter = adapter_for(&path, url);
@@ -1064,11 +922,132 @@ mod refresh_tests {
         );
     }
 
-    #[test]
-    fn the_lock_file_sits_beside_the_credentials_it_guards() {
-        assert_eq!(
-            lock_path(std::path::Path::new("/h/.claude/.credentials.json")),
-            PathBuf::from("/h/.claude/.credentials.json.teiryo.lock")
+    #[tokio::test]
+    async fn a_store_without_logins_says_how_to_add_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let adapter = ClaudeAdapter::with_config(dir.path().join("none"), String::new());
+        let Err(AuthError::NotLoggedIn(message)) = adapter.discover_accounts().await else {
+            panic!("no logins is not logged in");
+        };
+        assert!(message.contains("teiryod account add"), "{message}");
+    }
+
+    /// An id from before accounts were told apart has no login to look for.
+    #[tokio::test]
+    async fn an_account_that_is_not_a_stored_login_is_not_logged_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let adapter = ClaudeAdapter::with_config(dir.path().to_path_buf(), String::new());
+        let old = Account {
+            id: AccountId::from("claude:default"),
+            ..account()
+        };
+        for account in [old, account()] {
+            let err = expect_err(adapter.credential_for(&account).await);
+            assert!(matches!(err, AuthError::NotLoggedIn(_)), "got {err:?}");
+            let err = expect_err(adapter.refresh_credential(&account, None).await);
+            assert!(matches!(err, AuthError::NotLoggedIn(_)), "got {err:?}");
+        }
+    }
+
+    /// Two logins, each asked about with its own token; the refusal of one's
+    /// renewal says nothing about the other's.
+    #[tokio::test]
+    async fn accounts_are_polled_and_renewed_independently() {
+        let dir = tempfile::tempdir().unwrap();
+        let second = Account {
+            id: AccountId(format!("claude:{ORG}:{ACCOUNT}")),
+            ..account()
+        };
+        let server = serve(|request| match request.body.as_str() {
+            body if body.contains("dead-refresh") => {
+                (400, "", r#"{"error":"invalid_grant"}"#.into())
+            }
+            "" => (200, "", "{}".into()),
+            _ => (200, "", RENEWED.into()),
+        })
+        .await;
+        let adapter = ClaudeAdapter::with_config(dir.path().to_path_buf(), server.url.clone())
+            .with_token_url(server.url.clone());
+        std::fs::write(
+            login_in(&dir),
+            EXPIRED.replace("old-refresh", "dead-refresh"),
+        )
+        .unwrap();
+        std::fs::write(adapter.store().path(&second.id).unwrap(), EXPIRED).unwrap();
+        assert_eq!(adapter.discover_accounts().await.unwrap().len(), 2);
+
+        let err = expect_err(adapter.refresh_credential(&account(), None).await);
+        assert!(matches!(err, AuthError::Expired(_)), "got {err:?}");
+        let cred = adapter.refresh_credential(&second, None).await.unwrap();
+        adapter.probe(&second, &cred).await.unwrap();
+
+        let probe = server.requests().pop().unwrap();
+        assert!(
+            probe.head.to_lowercase().contains("bearer new-access"),
+            "{}",
+            probe.head
         );
+        assert_eq!(
+            written(&login_in(&dir))["claudeAiOauth"]["accessToken"],
+            "old-access",
+            "one account's renewal touched the other's login"
+        );
+    }
+
+    /// The token endpoint's own answer to "when?" holds for every caller, a
+    /// poll asked for by hand included.
+    #[tokio::test]
+    async fn a_retry_after_from_the_token_endpoint_is_honored() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(login_in(&dir), EXPIRED).unwrap();
+        let server = serve(|_| (429, "Retry-After: 600\r\n", "{}".into())).await;
+        let adapter = adapter_for(&login_in(&dir), server.url.clone());
+        let first = expect_err(adapter.refresh_credential(&account(), None).await);
+        let again = expect_err(adapter.refresh_credential(&account(), None).await);
+        assert!(first.to_string().contains("no renewal before"), "{first}");
+        assert_eq!(
+            first.to_string(),
+            again.to_string(),
+            "logged once, so stable"
+        );
+        assert_eq!(server.requests().len(), 1, "asked again too early");
+
+        // Once it has passed, the endpoint is asked again.
+        let state = adapter.refresh_state(&account().id).await;
+        state.lock().await.wait_until = Some(Utc::now());
+        let _ = adapter.refresh_credential(&account(), None).await;
+        assert_eq!(server.requests().len(), 2);
+    }
+
+    /// Falsifier for the test above: without a `Retry-After` there is no
+    /// instant to wait for, and the daemon's own backoff decides.
+    #[tokio::test]
+    async fn a_rate_limit_without_a_retry_after_is_transient() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(login_in(&dir), EXPIRED).unwrap();
+        let (url, hits, _) = endpoint(429, "{}", || {}).await;
+        let adapter = adapter_for(&login_in(&dir), url);
+        for _ in 0..2 {
+            let err = expect_err(adapter.refresh_credential(&account(), None).await);
+            assert!(matches!(err, AuthError::Store(_)), "got {err:?}");
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_login_end_date_the_server_sends_is_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(login_in(&dir), EXPIRED).unwrap();
+        let (url, _, _) = endpoint(
+            200,
+            r#"{"access_token":"a","expires_in":28800,"refresh_token_expires_in":86400}"#,
+            || {},
+        )
+        .await;
+        let adapter = adapter_for(&login_in(&dir), url);
+        adapter.refresh_credential(&account(), None).await.unwrap();
+        let ends = adapter.store().login_ends_at(&account().id).unwrap();
+        let hours = (ends - Utc::now()).num_minutes();
+        assert!((1439..=1440).contains(&hours), "{hours}");
     }
 }

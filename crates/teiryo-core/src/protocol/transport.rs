@@ -277,7 +277,7 @@ const INHERITED: &[&str] = &[
     "XDG_RUNTIME_DIR",
 ];
 
-/// The prefix of the daemon's own settings (`TEIRYO_CLAUDE_CREDENTIALS`,
+/// The prefix of the daemon's own settings (`TEIRYO_CLAUDE_ACCOUNTS`,
 /// `TEIRYO_CLAUDE_BASE_URL`, …), all of which a spawned daemon keeps.
 const INHERITED_PREFIX: &[u8] = b"TEIRYO_";
 
