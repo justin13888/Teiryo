@@ -43,17 +43,30 @@ const BRIDGE: Flag = Flag {
            needed (what `teiryo --ssh` runs on the remote host)",
 };
 
+/// Its arguments are [`teiryod::account`]'s own, so it is recognised before
+/// the flags are parsed; listed here for `--help`.
+const ACCOUNT: Flag = Flag {
+    long: "account",
+    value: None,
+    help: "Add, list and remove accounts, and import their history (see \
+           `teiryod account --help`)",
+};
+
 fn main() -> anyhow::Result<()> {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|arg| arg == ACCOUNT.long) {
+        std::process::exit(teiryod::account::main(args));
+    }
     // Before path resolution and the bind: `-V` must not start a daemon.
     match teiryo_core::version::handle_args_with(
         "teiryod",
         ABOUT,
         &teiryo_core::build_info!(),
-        &[BRIDGE, PRINT_SOCKET_PATH, PRINT_LOG_PATH],
+        &[ACCOUNT, BRIDGE, PRINT_SOCKET_PATH, PRINT_LOG_PATH],
     ) {
         Action::Run => {}
         Action::Exit(code) => std::process::exit(code),
-        // The first one given wins.
+        // The first one given wins. `account` is never first: it was handled.
         Action::Flags(given) => match given[0].long {
             long if long == BRIDGE.long => bridge(),
             long if long == PRINT_LOG_PATH.long => {

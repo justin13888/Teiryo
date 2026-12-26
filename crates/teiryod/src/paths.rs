@@ -90,10 +90,10 @@ impl Drop for SocketGuard {
     }
 }
 
-/// Take the instance lock beside `socket`, without blocking. `None` means
-/// another process holds it. The file is opened `O_NOFOLLOW`, so a symlink
+/// Take the instance lock beside `socket`, without blocking, and hold it for as
+/// long as the file is kept. `None` means another process holds it. The file is opened `O_NOFOLLOW`, so a symlink
 /// planted at the lock's name cannot redirect the create elsewhere.
-fn acquire_lock(socket: &Path) -> io::Result<Option<File>> {
+pub fn instance_lock(socket: &Path) -> io::Result<Option<File>> {
     let file = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
@@ -125,7 +125,7 @@ fn acquire_lock(socket: &Path) -> io::Result<Option<File>> {
 ///
 /// Deliberately reactor-free: nothing here needs the runtime.
 pub fn bind_socket(path: &Path) -> io::Result<BindOutcome> {
-    let Some(lock) = acquire_lock(path)? else {
+    let Some(lock) = instance_lock(path)? else {
         return Ok(BindOutcome::AlreadyRunning);
     };
     let listener = match std::os::unix::net::UnixListener::bind(path) {
@@ -241,7 +241,7 @@ mod tests {
     #[test]
     fn held_lock_wins_before_any_socket_exists() {
         let path = temp_socket();
-        let Some(_lock) = acquire_lock(&path).unwrap() else {
+        let Some(_lock) = instance_lock(&path).unwrap() else {
             panic!("a fresh lock should be free");
         };
         assert!(matches!(
