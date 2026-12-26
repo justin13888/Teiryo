@@ -1,13 +1,14 @@
 //! One poll task per (provider, account): interval ticks and injected manual
 //! triggers share a single loop, so `PollNow` needs no separate code path.
 
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::Utc;
 use teiryo_core::{
     Account, AccountId, AuthError, Credential, PollEvent, PollId, PollOutcome, PollSchedule,
-    PollTrigger, ProbeError, ProviderAdapter,
+    PollTrigger, ProbeError, ProviderAdapter, ProviderId,
 };
 use tokio::sync::{mpsc, watch};
 
@@ -33,6 +34,46 @@ const BACKOFF_FACTOR: u32 = 2;
 /// a longer gap. A `Retry-After` the provider sent itself is still honored
 /// beyond this — that is the provider's own answer, not our guess.
 const MAX_BACKOFF: Duration = Duration::from_secs(3600);
+
+/// Least time between requests on behalf of *different* accounts of one
+/// provider. Each account keeps its own cadence, but they share an address,
+/// and several starting or being refreshed together would arrive as a burst.
+const ACCOUNT_SPACING: Duration = Duration::from_secs(5);
+
+/// Whose request to each provider was let through last, and when it goes out.
+#[derive(Debug, Default)]
+pub struct Turns(HashMap<ProviderId, (AccountId, tokio::time::Instant)>);
+
+impl Turns {
+    /// Book the next request to `provider` for `account`, and say when it may
+    /// go out. An account never waits for itself: how often one account may
+    /// ask is its cadence and its backoff, and a poll asked for by hand is
+    /// held back by neither.
+    fn book(
+        &mut self,
+        provider: &ProviderId,
+        account: &AccountId,
+        now: tokio::time::Instant,
+    ) -> tokio::time::Instant {
+        let at = match self.0.get(provider) {
+            Some((last, at)) if last == account => now.max(*at),
+            Some((_, at)) => now.max(*at + ACCOUNT_SPACING),
+            None => now,
+        };
+        self.0.insert(provider.clone(), (account.clone(), at));
+        at
+    }
+}
+
+/// Wait until `account` may send its provider a request.
+async fn turn(daemon: &Daemon, account: &Account) {
+    let at = daemon.state.borrow_mut().turns.book(
+        &account.provider,
+        &account.id,
+        tokio::time::Instant::now(),
+    );
+    tokio::time::sleep_until(at).await;
+}
 
 /// How far a poll got before it produced its outcome.
 ///
@@ -493,7 +534,7 @@ pub fn spawn_poller(
                         // several tasks, and recovering them all on the same
                         // tick would fire simultaneous probes.
                         () = tokio::time::sleep(wait) => {
-                            match recheck(adapter.as_ref(), &account, &mut refresh_backoff).await {
+                            match recheck(&daemon, adapter.as_ref(), &account, &mut refresh_backoff).await {
                                 Ok(()) => {
                                     if let Some(t) = gate.credential_ok() {
                                         log_transition(&account, t, schedule, gate, &mut paused_since);
@@ -721,6 +762,7 @@ async fn poll_once(
     account: &Account,
     trigger: PollTrigger,
 ) -> Polled {
+    turn(daemon, account).await;
     let started = Instant::now();
     let polled = poll_outcome(adapter, account).await;
     let event = PollEvent {
@@ -819,6 +861,7 @@ async fn resolve_credential(
 /// `Ok` when the credential is usable again; otherwise the newer reason it is
 /// not, or `None` when nothing new was learned (a renewal not yet due).
 async fn recheck(
+    daemon: &Daemon,
     adapter: &dyn ProviderAdapter,
     account: &Account,
     backoff: &mut RefreshBackoff,
@@ -826,6 +869,7 @@ async fn recheck(
     match adapter.credential_for(account).await {
         Ok(_) => Ok(()),
         Err(AuthError::Expired(_)) if backoff.due(tokio::time::Instant::now()) => {
+            turn(daemon, account).await;
             match adapter.refresh_credential(account, None).await {
                 Ok(_) => {
                     tracing::info!(
@@ -1852,6 +1896,49 @@ mod tests {
             );
             assert_eq!(daemon.state.borrow().storage.accounts().unwrap(), [renamed]);
             assert!(roster.take_probed().is_empty());
+        })
+        .await;
+    }
+
+    #[test]
+    fn accounts_take_turns_and_never_wait_for_themselves() {
+        let (p, q) = ("p".to_owned(), "q".to_owned());
+        let (a, b) = (AccountId::from("a"), AccountId::from("b"));
+        let now = tokio::time::Instant::now();
+        let mut turns = Turns::default();
+        assert_eq!(turns.book(&p, &a, now), now);
+        assert_eq!(turns.book(&p, &a, now), now, "waited for itself");
+        assert_eq!(turns.book(&p, &b, now), now + ACCOUNT_SPACING);
+        assert_eq!(turns.book(&p, &a, now), now + ACCOUNT_SPACING * 2);
+        assert_eq!(turns.book(&q, &b, now), now, "providers are separate");
+        let later = now + ACCOUNT_SPACING * 9;
+        assert_eq!(turns.book(&p, &b, later), later, "an old turn still held");
+    }
+
+    /// At startup every account is due at once, and so they are when a client
+    /// refreshes them all.
+    #[tokio::test(start_paused = true)]
+    async fn polls_of_several_accounts_are_spread_out() {
+        let roster = Roster::of(&["a", "b", "c"]);
+        with_roster(roster.clone(), |daemon| async move {
+            let spread_out = |probed: Vec<(String, tokio::time::Instant)>| {
+                assert_eq!(ids(&probed), ["a", "b", "c"].into());
+                assert_eq!(probed.len(), 3);
+                for pair in probed.windows(2) {
+                    let gap = pair[1].1 - pair[0].1;
+                    assert!(gap >= ACCOUNT_SPACING, "{gap:?} apart");
+                }
+            };
+            tokio::time::sleep(Duration::from_secs(15)).await;
+            spread_out(roster.take_probed());
+            for tx in daemon.state.borrow().pollers.values() {
+                tx.send(PollTrigger::Manual {
+                    client: teiryo_core::ClientKind::Tui,
+                })
+                .unwrap();
+            }
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            spread_out(roster.take_probed());
         })
         .await;
     }

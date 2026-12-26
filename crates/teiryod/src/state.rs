@@ -15,7 +15,7 @@ use teiryo_core::{
 use tokio::sync::{mpsc, watch};
 
 use crate::config::{Config, LoadedConfig};
-use crate::scheduler::Schedule;
+use crate::scheduler::{Schedule, Turns};
 
 /// Rolling health counters for one (provider, account) poll task. The
 /// wire-facing view is [`teiryo_core::AccountHealth`], assembled in
@@ -80,6 +80,8 @@ pub struct SharedState {
     /// lets `Providers` explain an empty dashboard instead of leaving the
     /// failure in the log alone.
     pub discovery_errors: HashMap<ProviderId, String>,
+    /// Spaces out requests made for different accounts of one provider.
+    pub turns: Turns,
 }
 
 /// How far back [`Daemon::hydrate_account`] looks for the reset that anchors a
@@ -297,6 +299,7 @@ impl Daemon {
                 presenters: HashMap::new(),
                 observed_starts: HashMap::new(),
                 discovery_errors: HashMap::new(),
+                turns: Turns::default(),
             })),
             watch_tx,
             config_tx,
