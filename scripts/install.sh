@@ -414,8 +414,8 @@ if $service; then
     echo
     echo "[Service]"
     echo "Type=exec"
-    # `$` would start a variable in a command line, though not in Environment=.
-    echo "ExecStart=\"$(unit_escape "$daemon" | sed 's/\$/$$/g')\""
+    # No variable is expanded in the program's own path, so `$` stays as it is.
+    echo "ExecStart=\"$(unit_escape "$daemon")\""
     # A user service does not see what the shell sets, and these two decide
     # which database, logins and settings the daemon uses.
     for name in XDG_DATA_HOME XDG_CONFIG_HOME; do
@@ -461,7 +461,15 @@ while :; do
       echo "install: $tuis open teiryo TUI(s) still run the previous build; quit and relaunch them"
     fi
     if $service; then
-      echo "install: it runs as a service; stop it with: systemctl --user stop teiryod"
+      # An open TUI may have started its own first, which the unit then finds
+      # running and leaves alone.
+      sleep 0.5
+      if [ "$(systemctl --user is-active teiryod.service)" = active ]; then
+        echo "install: it runs as a service; stop it with: systemctl --user stop teiryod"
+      else
+        echo "install: a TUI started teiryod before the service could; the service takes over"
+        echo "install: within 30 s of that one ending (quit teiryo, then: pkill -x -u $(id -un) teiryod)"
+      fi
       if [ "$(loginctl show-user "$uid" --property=Linger --value 2>/dev/null || true)" != yes ]; then
         echo "install: it stops when you log out, and starts when you log in; to have it always run:"
         echo "install:   sudo loginctl enable-linger $(id -un)"

@@ -107,9 +107,12 @@ live_daemon_pids() {
 unit="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/teiryod.service"
 if [ -f "$unit" ] && sed -n 1p "$unit" | grep -q "^# Written by Teiryo's scripts/install.sh"; then
   echo "uninstall: removing the teiryod service"
-  systemctl --user --quiet disable --now teiryod.service
+  # Without a session to talk to there is nothing running it either; the link
+  # that would start it is removed by hand.
+  systemctl --user --quiet disable --now teiryod.service ||
+    rm -f "$(dirname "$unit")/default.target.wants/teiryod.service"
   rm -f "$unit"
-  systemctl --user daemon-reload
+  systemctl --user daemon-reload || true
 fi
 
 pids=$(live_daemon_pids)
