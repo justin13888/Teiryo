@@ -188,6 +188,7 @@ mod tests {
                 interval_secs: 60,
                 next_poll_at: None,
             },
+            login_ends_at: None,
         }]);
         app.activity = vec![event(false), event(true)];
         app.health = vec![ProviderHealth {
@@ -497,6 +498,7 @@ mod tests {
                 interval_secs: 60,
                 next_poll_at: None,
             },
+            login_ends_at: None,
         }]);
         assert!(rendered(&mut app, 100, 40).contains("no quota data yet"));
 

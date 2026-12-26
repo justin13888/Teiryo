@@ -209,6 +209,10 @@ impl teiryo_core::Authenticator for ClaudeAdapter {
         Ok(accounts)
     }
 
+    fn login_ends_at(&self, account: &Account) -> Option<DateTime<Utc>> {
+        self.store.login_ends_at(&account.id)
+    }
+
     async fn credential_for(&self, account: &Account) -> Result<Credential, AuthError> {
         let creds = credentials::load(&self.login_path(account)?)?;
         if creds.is_expired() {

@@ -747,6 +747,7 @@ fn account_lines(provider: &ProviderHealth, now: DateTime<Utc>) -> Vec<Line<'sta
                 pause_reason = Some(reason);
             }
             PollSchedule::Disabled => spans.push(Span::styled("disabled", theme::dim())),
+            PollSchedule::Archived => spans.push(Span::styled("archived", theme::dim())),
             PollSchedule::Unregistered => {}
         }
         if let Some(ts) = account.last_poll_ts {

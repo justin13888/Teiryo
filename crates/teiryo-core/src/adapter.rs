@@ -67,6 +67,13 @@ pub trait Authenticator: Send + Sync {
     /// [`AuthError::Expired`] and the daemon calls it.
     async fn credential_for(&self, account: &Account) -> Result<Credential, AuthError>;
 
+    /// When `account`'s login ends for good, after which nothing but the user
+    /// signing in again helps. Subject to the same rules as
+    /// [`Self::credential_for`]. The default does not know.
+    fn login_ends_at(&self, _account: &Account) -> Option<DateTime<Utc>> {
+        None
+    }
+
     /// Mint a fresh credential for `account`, for when the stored one cannot
     /// be used: [`Self::credential_for`] answered [`AuthError::Expired`]
     /// (`rejected` is `None`), or the provider refused the credential it

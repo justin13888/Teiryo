@@ -36,6 +36,8 @@ pub struct SharedState {
     /// Discovered accounts: startup's in registry order, then any a later
     /// re-discovery found, in the order it found them.
     pub accounts: Vec<Account>,
+    /// Accounts with a history and no login: shown, never polled.
+    pub archived: Vec<Account>,
     /// Latest completed poll per account (any outcome).
     pub latest_poll: HashMap<AccountId, PollEvent>,
     /// Latest *successful* poll per account — the windows `Status` serves.
@@ -229,6 +231,17 @@ fn reported(schedule: Schedule) -> PollSchedule {
     }
 }
 
+/// Health of a provider nothing is known about yet.
+fn empty_health(provider: &ProviderId) -> ProviderHealth {
+    ProviderHealth {
+        provider: provider.clone(),
+        accounts: Vec::new(),
+        consecutive_failures: 0,
+        last_error: None,
+        discovery_error: None,
+    }
+}
+
 /// Fallback for an account whose adapter is not registered — it cannot happen
 /// for a scheduled account, but `Status` must still render something sane.
 fn default_hint() -> RenderHint {
@@ -287,6 +300,7 @@ impl Daemon {
             state: Rc::new(RefCell::new(SharedState {
                 storage,
                 accounts: Vec::new(),
+                archived: Vec::new(),
                 latest_poll: HashMap::new(),
                 latest_success: HashMap::new(),
                 health: HashMap::new(),
@@ -395,6 +409,45 @@ impl Daemon {
         if let Some(known) = st.accounts.iter_mut().find(|a| a.id == account.id) {
             known.label.clone_from(&account.label);
         }
+    }
+
+    /// Bring the archived accounts of `provider` in line with the database:
+    /// those with a history that are not running. Returns whether that changed
+    /// anything. Read again each time rather than once, because `teiryod
+    /// account` may rename one from outside.
+    pub fn sync_archived(&self, provider: &ProviderId) -> bool {
+        let fresh: Vec<Account> = {
+            let st = self.state.borrow();
+            let stored = match st.storage.accounts() {
+                Ok(stored) => stored,
+                Err(e) => {
+                    tracing::warn!(provider, error = %e, "failed to read stored accounts");
+                    return false;
+                }
+            };
+            stored
+                .into_iter()
+                .filter(|a| a.provider == *provider)
+                .filter(|a| !st.accounts.iter().any(|running| running.id == a.id))
+                // One added and removed before its first poll has nothing to show.
+                .filter(|a| matches!(st.storage.latest_poll_for(&a.id), Ok(Some(_))))
+                .collect()
+        };
+        let known: Vec<Account> = {
+            let mut st = self.state.borrow_mut();
+            let (known, others) = std::mem::take(&mut st.archived)
+                .into_iter()
+                .partition(|a| a.provider == *provider);
+            st.archived = others;
+            st.archived.extend(fresh.iter().cloned());
+            known
+        };
+        for account in &fresh {
+            if !known.iter().any(|k| k.id == account.id) {
+                self.hydrate_account(account);
+            }
+        }
+        known != fresh
     }
 
     /// Whether `account` has a poll task.
@@ -606,11 +659,14 @@ impl Daemon {
         account: Option<&AccountId>,
     ) -> Vec<AccountStatus> {
         let st = self.state.borrow();
+        let archived = st.archived.iter().map(|a| (a, true));
         st.accounts
             .iter()
-            .filter(|a| provider.is_none_or(|p| &a.provider == p))
-            .filter(|a| account.is_none_or(|id| &a.id == id))
-            .map(|a| {
+            .map(|a| (a, false))
+            .chain(archived)
+            .filter(|(a, _)| provider.is_none_or(|p| &a.provider == p))
+            .filter(|(a, _)| account.is_none_or(|id| &a.id == id))
+            .map(|(a, archived)| {
                 let success = st.latest_success.get(&a.id);
                 let presenter = st.presenters.get(&a.provider);
                 let windows = match success.map(|e| &e.outcome) {
@@ -634,11 +690,17 @@ impl Daemon {
                     last_poll: st.latest_poll.get(&a.id).cloned(),
                     last_success: success.map(|e| e.ts),
                     configured_interval_secs: interval_secs(st.config.poll_interval(&a.provider)),
-                    schedule: st
-                        .poll_schedules
-                        .get(&a.id)
-                        .cloned()
-                        .unwrap_or(PollSchedule::Unregistered),
+                    schedule: if archived {
+                        PollSchedule::Archived
+                    } else {
+                        st.poll_schedules
+                            .get(&a.id)
+                            .cloned()
+                            .unwrap_or(PollSchedule::Unregistered)
+                    },
+                    login_ends_at: presenter
+                        .filter(|_| !archived)
+                        .and_then(|adapter| adapter.login_ends_at(a)),
                 }
             })
             .collect()
@@ -653,13 +715,7 @@ impl Daemon {
         for account in &st.accounts {
             let entry = by_provider
                 .entry(account.provider.as_str())
-                .or_insert_with(|| ProviderHealth {
-                    provider: account.provider.clone(),
-                    accounts: Vec::new(),
-                    consecutive_failures: 0,
-                    last_error: None,
-                    discovery_error: None,
-                });
+                .or_insert_with(|| empty_health(&account.provider));
             let counters = st
                 .health
                 .get(&(account.provider.clone(), account.id.clone()))
@@ -683,16 +739,25 @@ impl Daemon {
                     .unwrap_or(PollSchedule::Unregistered),
             });
         }
+        // Listed, but counted for nothing: whatever its last poll ran into, an
+        // account nobody polls is not failing.
+        for account in &st.archived {
+            by_provider
+                .entry(account.provider.as_str())
+                .or_insert_with(|| empty_health(&account.provider))
+                .accounts
+                .push(AccountHealth {
+                    account: account.id.clone(),
+                    consecutive_failures: 0,
+                    last_error: None,
+                    last_poll_ts: st.latest_poll.get(&account.id).map(|e| e.ts),
+                    schedule: PollSchedule::Archived,
+                });
+        }
         for (provider, error) in &st.discovery_errors {
             by_provider
                 .entry(provider.as_str())
-                .or_insert_with(|| ProviderHealth {
-                    provider: provider.clone(),
-                    accounts: Vec::new(),
-                    consecutive_failures: 0,
-                    last_error: None,
-                    discovery_error: None,
-                })
+                .or_insert_with(|| empty_health(provider))
                 .discovery_error = Some(error.clone());
         }
         let mut list: Vec<_> = by_provider.into_values().collect();

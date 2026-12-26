@@ -283,6 +283,7 @@ fn account_line(status: &AccountStatus, now: DateTime<Utc>) -> Line<'static> {
             Style::default().fg(theme::WARN),
         )),
         PollSchedule::Disabled => spans.push(Span::styled("  disabled", theme::dim())),
+        PollSchedule::Archived => spans.push(Span::styled("  archived", theme::dim())),
         PollSchedule::Polling { .. } | PollSchedule::Unregistered => {}
     }
     match &status.last_poll {

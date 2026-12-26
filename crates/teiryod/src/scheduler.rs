@@ -659,6 +659,8 @@ pub fn reconcile(
             Some(message) => st.discovery_errors.insert(provider.clone(), message),
             None => st.discovery_errors.remove(&provider),
         };
+        // Archived accounts are presented by it too, with no poll task.
+        st.presenters.insert(provider.clone(), adapter.clone());
     }
     let found = match found {
         Ok(accounts) => accounts,
@@ -696,6 +698,7 @@ pub fn reconcile(
             }
         }
     }
+    changed |= daemon.sync_archived(&provider);
     if changed {
         daemon.announce();
     }
@@ -1939,6 +1942,63 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_secs(20)).await;
             spread_out(roster.take_probed());
+        })
+        .await;
+    }
+
+    /// An account goes from polled to archived and back with its login, and
+    /// one that was never polled is not worth a row.
+    #[tokio::test(start_paused = true)]
+    async fn an_account_without_a_login_is_archived_if_it_has_a_history() {
+        let roster = Roster::of(&["a", "b"]);
+        with_roster(roster.clone(), |daemon| async move {
+            tokio::time::sleep(FEW_POLLS).await;
+            let never_polled = member("c");
+            daemon
+                .state
+                .borrow()
+                .storage
+                .upsert_account(&never_polled)
+                .unwrap();
+            let schedules = |daemon: &Daemon| -> Vec<(String, bool)> {
+                daemon
+                    .status(None, None)
+                    .into_iter()
+                    .map(|s| (s.account.id.0, s.schedule == PollSchedule::Archived))
+                    .collect()
+            };
+
+            roster.now(Ok(vec![member("b")]));
+            tokio::time::sleep(Duration::from_secs(40)).await;
+            assert_eq!(
+                schedules(&daemon),
+                [("b".to_owned(), false), ("a".to_owned(), true)]
+            );
+            // `a` failed every poll, and is no longer failing: it is not polled.
+            let health = daemon.provider_health();
+            let a = health[0].accounts.iter().find(|h| h.account.0 == "a");
+            assert_eq!(a.unwrap().consecutive_failures, 0);
+
+            // Renamed by `teiryod account label`, which writes the database.
+            let renamed = Account {
+                label: "old".into(),
+                ..member("a")
+            };
+            daemon
+                .state
+                .borrow()
+                .storage
+                .upsert_account(&renamed)
+                .unwrap();
+            let generation = daemon.config_state().generation;
+            tokio::time::sleep(Duration::from_secs(40)).await;
+            assert_eq!(daemon.state.borrow().archived, [renamed]);
+            assert!(daemon.config_state().generation > generation);
+
+            roster.now(Ok(vec![member("a"), member("b")]));
+            tokio::time::sleep(Duration::from_secs(40)).await;
+            assert!(daemon.state.borrow().archived.is_empty());
+            assert_eq!(running(&daemon), ["a", "b"]);
         })
         .await;
     }

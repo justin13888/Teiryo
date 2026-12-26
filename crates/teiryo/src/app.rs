@@ -1978,6 +1978,7 @@ mod tests {
                 interval_secs: 60,
                 next_poll_at: None,
             },
+            login_ends_at: None,
         }
     }
 

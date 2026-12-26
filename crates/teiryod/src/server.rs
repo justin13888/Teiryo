@@ -209,7 +209,8 @@ fn poll_now(daemon: &Daemon, provider: &str, account: Option<&AccountId>) -> Res
         .filter(|((_, a), _)| account.is_none_or(|id| a == id))
         .map(|(_, tx)| tx.clone())
         .collect();
-    let provider_known = st.pollers.keys().any(|(p, _)| p == provider);
+    let provider_known = st.known_providers.iter().any(|p| p == provider);
+    let archived = account.is_some_and(|id| st.archived.iter().any(|a| &a.id == id));
     let enabled = st.config.provider_enabled(provider);
     drop(st);
     if !provider_known {
@@ -225,6 +226,12 @@ fn poll_now(daemon: &Daemon, provider: &str, account: Option<&AccountId>) -> Res
         return Response::Err(
             ErrorKind::BadRequest,
             format!("provider {provider:?} is disabled in config"),
+        );
+    }
+    if archived {
+        return Response::Err(
+            ErrorKind::BadRequest,
+            "this account is archived: without a login it is not polled".to_owned(),
         );
     }
     if targets.is_empty() {
