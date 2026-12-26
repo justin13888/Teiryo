@@ -103,6 +103,15 @@ live_daemon_pids() {
   done
 }
 
+# The service scripts/install.sh --service wrote, which would start it again.
+unit="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/teiryod.service"
+if [ -f "$unit" ] && sed -n 1p "$unit" | grep -q "^# Written by Teiryo's scripts/install.sh"; then
+  echo "uninstall: removing the teiryod service"
+  systemctl --user --quiet disable --now teiryod.service
+  rm -f "$unit"
+  systemctl --user daemon-reload
+fi
+
 pids=$(live_daemon_pids)
 if [ -n "$pids" ]; then
   echo "uninstall: stopping the running teiryod"

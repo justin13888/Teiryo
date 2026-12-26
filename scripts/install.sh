@@ -4,6 +4,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/justin13888/Teiryo/master/scripts/install.sh | sh
 #   curl -fsSL … | sh -s -- --version 2026.10.29-7e4fed8e9aed --dir ~/bin
 #   scripts/install.sh --from-source          # what `mise run install` runs
+#   … --service                               # and keep teiryod running
 #
 # By default it installs a GitHub release: the archive for this machine's
 # target, checked against the release's SHA256SUMS (and its build-provenance
@@ -23,6 +24,11 @@
 # own directory before falling back to $PATH, so installing the TUI alone
 # leaves it unable to start its daemon. teiryod goes first, so the TUI is never
 # present without it.
+#
+# --service (Linux with systemd) also installs a systemd user unit, so teiryod
+# runs without a TUI and comes back after a crash or a reboot. Once the unit is
+# there, every later install restarts the daemon through it, flag or not, and
+# `mise run uninstall` removes it.
 #
 # Only this user's processes are counted or signalled (`pgrep -u`): on a host
 # where several users run Teiryo, everyone else's daemon is left alone.
@@ -54,17 +60,19 @@ set -eu
 repo=justin13888/Teiryo
 
 usage() {
-  echo "usage: install.sh [--version VERSION] [--dir DIR] | --from-source" >&2
+  echo "usage: install.sh [--service] [--version VERSION] [--dir DIR] | --from-source [--service]" >&2
   exit 2
 }
 
 from_source=false
+service=false
 version=""
 dest="${TEIRYO_INSTALL_DIR:-$HOME/.local/bin}"
 dest_given=false
 while [ $# -gt 0 ]; do
   case "$1" in
     --from-source) from_source=true ;;
+    --service) service=true ;;
     --version)
       [ $# -ge 2 ] || usage
       version=$2
@@ -99,6 +107,24 @@ for tool in pgrep ps perl; do
     exit 1
   fi
 done
+
+# The unit is recognised as this script's by its first line, so one the user
+# wrote is never overwritten.
+unit="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/teiryod.service"
+unit_mark="# Written by Teiryo's scripts/install.sh; changes are lost on the next install."
+if [ -f "$unit" ]; then
+  if [ "$(sed -n 1p "$unit")" = "$unit_mark" ]; then
+    service=true
+  elif $service; then
+    echo "install: $unit exists and is not this script's; remove it first" >&2
+    exit 1
+  fi
+fi
+if $service && ! systemctl --user show-environment >/dev/null 2>&1; then
+  echo "install: the service needs a systemd user session, and there is none to talk to" >&2
+  echo "install: (after \`su\` or \`sudo\`, log in as this user instead, or use \`machinectl shell\`)" >&2
+  exit 1
+fi
 
 realdir() { CDPATH='' cd -- "$1" && pwd -P; }
 
@@ -329,6 +355,10 @@ installed_daemon_running() {
 # compatibility: left running across an upgrade, the old one keeps the socket
 # and keeps serving the old code (a new TUI would replace it, but only once one
 # meets it). Signalled by pid, so only the processes counted here are touched.
+# The service's is stopped through systemd first, or it would be started again.
+if $service; then
+  systemctl --user stop teiryod.service 2>/dev/null || true
+fi
 pids=$(live_daemon_pids)
 if [ -n "$pids" ]; then
   echo "install: stopping the running teiryod"
@@ -371,13 +401,47 @@ elif [ "$held" != 0 ]; then
   exit 1
 fi
 
+# A value inside double quotes in a unit file: backslashes and quotes are
+# escaped, and `%` starts a specifier.
+unit_escape() { printf '%s' "$1" | sed 's/[\\"]/\\&/g; s/%/%%/g'; }
+
+if $service; then
+  mkdir -p "$(dirname "$unit")"
+  {
+    echo "$unit_mark"
+    echo "[Unit]"
+    echo "Description=Teiryo daemon: polls usage quotas"
+    echo
+    echo "[Service]"
+    echo "Type=exec"
+    # `$` would start a variable in a command line, though not in Environment=.
+    echo "ExecStart=\"$(unit_escape "$daemon" | sed 's/\$/$$/g')\""
+    # A user service does not see what the shell sets, and these two decide
+    # which database, logins and settings the daemon uses.
+    for name in XDG_DATA_HOME XDG_CONFIG_HOME; do
+      eval "value=\${$name:-}"
+      # shellcheck disable=SC2154 # set by the eval
+      [ -z "$value" ] || echo "Environment=\"$name=$(unit_escape "$value")\""
+    done
+    # Also after a clean exit: a client can ask the daemon to stop, and one
+    # that finds another daemon running exits at once, to take over later.
+    echo "Restart=always"
+    echo "RestartSec=30"
+    echo
+    echo "[Install]"
+    echo "WantedBy=default.target"
+  } >"$unit.new"
+  mv -f "$unit.new" "$unit"
+  systemctl --user daemon-reload
+  systemctl --user --quiet enable teiryod.service
+  systemctl --user start teiryod.service
 # teiryod does not detach itself — the TUI is what normally starts it in a
 # session of its own — so the script has to: in a session of its own, so a
 # Ctrl-C during the wait below cannot reach it. Its output is appended to the
 # log, where a failure before logging starts would otherwise be lost. macOS
 # has no setsid(1); perl's POSIX::setsid is the same call. Neither fails here,
 # because a background job of a non-interactive shell never leads its group.
-if command -v setsid >/dev/null 2>&1; then
+elif command -v setsid >/dev/null 2>&1; then
   setsid "$daemon" </dev/null >>"$log" 2>&1 &
 else
   # shellcheck disable=SC2016 # perl, not shell, expands these
@@ -395,6 +459,13 @@ while :; do
     tuis=$(release_pids teiryo | wc -l | tr -d ' ')
     if [ "$tuis" -gt 0 ]; then
       echo "install: $tuis open teiryo TUI(s) still run the previous build; quit and relaunch them"
+    fi
+    if $service; then
+      echo "install: it runs as a service; stop it with: systemctl --user stop teiryod"
+      if [ "$(loginctl show-user "$uid" --property=Linger --value 2>/dev/null || true)" != yes ]; then
+        echo "install: it stops when you log out, and starts when you log in; to have it always run:"
+        echo "install:   sudo loginctl enable-linger $(id -un)"
+      fi
     fi
     exit 0
   fi
