@@ -8,8 +8,11 @@
 
 mod credentials;
 mod parser;
+pub mod profile;
 mod refresh;
 pub mod store;
+#[cfg(test)]
+mod test_server;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
