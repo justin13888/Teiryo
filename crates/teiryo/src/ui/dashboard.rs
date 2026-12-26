@@ -9,7 +9,7 @@ use ratatui::Frame;
 
 use teiryo_core::{AccountStatus, PollSchedule, QuotaSnapshot, WindowView};
 
-use crate::app::{App, Pane, RowRef};
+use crate::app::{is_archived, App, Pane, RowRef};
 use crate::metrics;
 use crate::ui::format::{
     cells, format_countdown, format_elapsed, format_span, outcome_text, pad_to_cells,
@@ -51,9 +51,8 @@ fn identity_line(app: &App) -> Line<'static> {
             Style::default().fg(theme::ACCENT),
         ));
     }
-    let accounts = app.statuses.len();
-    let windows: usize = app.statuses.iter().map(|s| s.windows.len()).sum();
-    if accounts == 0 {
+    let windows: usize = app.live().map(|s| s.windows.len()).sum();
+    if app.live().next().is_none() {
         // Connected with nothing to show is either "not reported yet" or
         // "discovery failed", and only the second has something to say.
         match app.discovery_failure() {
@@ -61,13 +60,15 @@ fn identity_line(app: &App) -> Line<'static> {
                 format!("  {why}"),
                 Style::default().fg(theme::WARN),
             )),
+            None if !app.statuses.is_empty() => {
+                spans.push(Span::styled("  archived accounts only", theme::dim()));
+            }
             None => spans.push(Span::styled("  waiting for the daemon", theme::dim())),
         }
         return Line::from(spans);
     }
     let names: Vec<String> = app
-        .statuses
-        .iter()
+        .live()
         .map(|s| format!("{}/{}", s.account.provider, s.account.label))
         .collect();
     spans.push(Span::raw("  "));
@@ -169,10 +170,10 @@ fn headroom_line(app: &App) -> Line<'static> {
     ])
 }
 
-/// Highest-utilization window across every account.
+/// Highest-utilization window across every account with a login. An archived
+/// one's last reading says nothing about what is left now.
 fn worst_window(app: &App) -> Option<(&WindowView, f64)> {
-    app.statuses
-        .iter()
+    app.live()
         .flat_map(|s| s.windows.iter())
         .filter_map(|view| metrics::utilization(&view.window).map(|r| (view, r)))
         .max_by(|a, b| a.1.total_cmp(&b.1))
@@ -218,7 +219,10 @@ pub fn render_quotas(frame: &mut Frame<'_>, area: Rect, app: &mut App, now: Date
     let rows = app.rows();
     // The derived numbers get a line of their own only while every row can
     // have one: bars survive, continuation lines go first.
-    let window_rows = rows.iter().filter(|r| r.window.is_some()).count();
+    let window_rows = rows
+        .iter()
+        .filter(|r| r.window.is_some() && !is_archived(&app.statuses[r.account]))
+        .count();
     let two_line = rows.len() + window_rows <= inner.height as usize;
     let items: Vec<ListItem<'_>> = if rows.is_empty() {
         let line = match app.discovery_failure() {
@@ -242,6 +246,9 @@ pub fn render_quotas(frame: &mut Frame<'_>, area: Rect, app: &mut App, now: Date
                         window: Some(wi), ..
                     } => {
                         let view = &status.windows[*wi];
+                        if is_archived(status) {
+                            return ListItem::new(archived_window_line(view, inner_width));
+                        }
                         let points = app.recent_points(&status.account.id, &view.window.id);
                         window_lines(
                             view,
@@ -283,8 +290,24 @@ fn account_line(status: &AccountStatus, now: DateTime<Utc>) -> Line<'static> {
             Style::default().fg(theme::WARN),
         )),
         PollSchedule::Disabled => spans.push(Span::styled("  disabled", theme::dim())),
-        PollSchedule::Archived => spans.push(Span::styled("  archived", theme::dim())),
+        PollSchedule::Archived => {
+            let last = match status.last_success {
+                Some(ts) => format!(
+                    "  archived · last reading {}",
+                    ts.with_timezone(&chrono::Local).format("%Y-%m-%d")
+                ),
+                None => "  archived · never read".to_owned(),
+            };
+            spans.push(Span::raw(last));
+            return Line::from(spans).patch_style(theme::dim());
+        }
         PollSchedule::Polling { .. } | PollSchedule::Unregistered => {}
+    }
+    if let Some(warning) = login_warning(status, now) {
+        spans.push(Span::styled(
+            format!("  {warning}"),
+            Style::default().fg(theme::WARN),
+        ));
     }
     match &status.last_poll {
         Some(event) => {
@@ -317,6 +340,39 @@ fn account_line(status: &AccountStatus, now: DateTime<Utc>) -> Line<'static> {
         None => spans.push(Span::styled("  not polled yet", theme::dim())),
     }
     Line::from(spans)
+}
+
+/// How long before a login ends the account's row starts to say so.
+const LOGIN_WARNING: chrono::Duration = chrono::Duration::days(7);
+
+/// That the account's login ends soon, or has, and what to do about it. The
+/// daemon cannot: only the user can sign in.
+fn login_warning(status: &AccountStatus, now: DateTime<Utc>) -> Option<String> {
+    let ends = status.login_ends_at?;
+    if ends > now + LOGIN_WARNING {
+        return None;
+    }
+    let when = if ends > now {
+        format!("login ends in {}", format_countdown(ends, now))
+    } else {
+        "login ended".to_owned()
+    };
+    Some(format!("{when} — run `teiryod account add`"))
+}
+
+/// A window of an archived account: its last reading, dimmed. Nothing derived
+/// from the clock, neither a reset nor a pace, since that window is long over.
+fn archived_window_line(view: &WindowView, width: usize) -> Line<'static> {
+    let mut view = view.clone();
+    view.window.reset_at = None;
+    // Any time does: without a reset there is nothing to measure it against.
+    let line = gauge_line(&view, width, DateTime::UNIX_EPOCH, false);
+    Line::from(
+        line.spans
+            .into_iter()
+            .map(|span| Span::styled(span.content, theme::dim()))
+            .collect::<Vec<_>>(),
+    )
 }
 
 /// One window row: the gauge line, and under it — when the pane is tall enough
