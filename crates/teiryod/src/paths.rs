@@ -127,7 +127,9 @@ pub fn history_lock(path: &Path, using: HistoryUse) -> io::Result<Option<File>> 
 /// `flock` the file at `path`, creating it. It is opened `O_NOFOLLOW`, so a
 /// symlink planted at the lock's name cannot redirect the create elsewhere.
 fn lock(path: &Path, how: libc::c_int) -> io::Result<Option<File>> {
+    // Readable too: NFS turns a shared `flock` into a read lock, which needs it.
     let file = std::fs::OpenOptions::new()
+        .read(true)
         .write(true)
         .create(true)
         .truncate(false)
@@ -249,6 +251,22 @@ mod tests {
             .mode();
         assert_eq!(lock_mode & 0o777, 0o600, "lock must be owner-only");
         cleanup(&path);
+    }
+
+    /// Daemons share the history; whoever rewrites it is alone with it.
+    #[test]
+    fn the_history_is_shared_by_daemons_and_rewritten_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.lock");
+        let take = |using| history_lock(&path, using).unwrap();
+        let daemons = (take(HistoryUse::Shared), take(HistoryUse::Shared));
+        assert!(daemons.0.is_some() && daemons.1.is_some());
+        assert!(take(HistoryUse::Alone).is_none());
+        drop(daemons);
+        let import = take(HistoryUse::Alone);
+        assert!(import.is_some());
+        assert!(take(HistoryUse::Shared).is_none());
+        assert!(take(HistoryUse::Alone).is_none());
     }
 
     #[test]

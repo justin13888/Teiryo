@@ -621,6 +621,14 @@ mod tests {
         }
         let again = dest.import_history(&path, &targets, false).unwrap();
         assert!(again.iter().all(|t| t.added == 0));
+
+        // Two of them may turn out to be one account.
+        let mut dest = Storage::open_in_memory().unwrap();
+        let one = account("claude:second");
+        let targets = targets.map(|(from, _)| (from, one.clone()));
+        let done = dest.import_history(&path, &targets, false).unwrap();
+        assert_eq!(done.iter().map(|t| t.added).collect::<Vec<_>>(), [3, 3]);
+        assert_eq!(dest.extent(&one.id).unwrap().polls, 6);
     }
 
     #[test]

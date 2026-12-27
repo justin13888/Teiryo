@@ -494,6 +494,16 @@ fn import_targets(
     }
     let mut targets = Vec::new();
     for from in recorded {
+        // Recorded under a sign-in's own id, so whose it is is known.
+        if let (Some(name), true, Some(_)) = (into, alone, Identity::from_account_id(&from.id)) {
+            if into_id(name, dir, known)? != from.id {
+                bail!(
+                    "this history was recorded as {} ({}), not {name}; leave --into out",
+                    from.id,
+                    from.label
+                );
+            }
+        }
         let (id, own_label) = match into {
             Some(name) if alone || unnamed(from) => (into_id(name, dir, known)?, None),
             _ if unnamed(from) => {
@@ -813,6 +823,11 @@ mod tests {
             targets(std::slice::from_ref(&work), None, None).unwrap(),
             [pair(WORK, "work")]
         );
+
+        let alone = |into| targets(std::slice::from_ref(&home), Some(into), None);
+        assert!(alone(WORK).unwrap_err().contains("recorded as"));
+        assert!(alone("claude:unsure").is_err());
+        assert_eq!(alone(HOME).unwrap(), [pair(HOME, HOME)]);
 
         // With one from before ids among them, that one's owner is needed.
         let mixed = [account(BEFORE_IDS, "default"), work];

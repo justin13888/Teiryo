@@ -472,8 +472,12 @@ fn stopping_during_a_renewal_keeps_the_login() {
     );
     was_asked.recv_timeout(Duration::from_secs(20)).unwrap();
     let pid = daemon.0.id().to_string();
-    let killed = Command::new("kill").args(["-TERM", &pid]).status().unwrap();
-    assert!(killed.success());
+    // Twice, as from two clients replacing the same daemon.
+    for _ in 0..2 {
+        let killed = Command::new("kill").args(["-TERM", &pid]).status().unwrap();
+        assert!(killed.success());
+        std::thread::sleep(Duration::from_millis(100));
+    }
     wait_for("the daemon's end", || {
         daemon.0.try_wait().unwrap().is_some()
     });

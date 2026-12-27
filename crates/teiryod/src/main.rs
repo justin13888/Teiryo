@@ -136,11 +136,12 @@ fn main() -> anyhow::Result<()> {
             }
         };
         // Storage writes are synchronous, so there is nothing to flush. What
-        // may not be cut off is a login's renewal.
+        // may not be cut off is a login's renewal. Only a user at a terminal
+        // may choose to: two clients replacing one daemon both send SIGTERM.
         tokio::select! {
             () = teiryod::settle(&adapters) => {}
-            signal = signals.recv() => {
-                tracing::warn!(signal, "signal received again, stopping at once");
+            _ = signals.interrupt.recv() => {
+                tracing::warn!("interrupted, stopping at once");
             }
         }
         anyhow::Ok(())

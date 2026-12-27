@@ -71,7 +71,7 @@ systemctl --user start teiryod   # if it is a service; otherwise open teiryo
 - The order does not matter: an account can be imported before or after it is added.
 - Importing works on a copy, and importing again adds only what is missing.
 - `(new here)` after an id means that no account had it before. If you expected one to, check the id before you import without `--dry-run`.
-- `--into ACCOUNT` names the account of a `claude:default` history instead. It is refused when `identity.json` names a different one.
+- `--into ACCOUNT` names the account of a `claude:default` history instead. It is refused when `identity.json` names a different one, or when the history already has an account id of its own.
 - If `identity.json` has no ids (that user had logged out), pass `--into claude:NAME` to import under a made-up id, and `teiryod account merge claude:NAME ACCOUNT` once the account is known.
 - `merge` cannot be undone. Copy `teiryo.db*` from `~/.local/share/teiryo` first if you are not sure of the account.
 - Older versions recorded every login as one account. If a user's Claude Code was ever switched to another account, its history mixes both, and importing cannot tell them apart.
