@@ -2,7 +2,7 @@
 rust = { version = "stable", components = "rustfmt,clippy" }
 hk = "latest"
 pkl = "latest"
-"ubi:convco/convco" = { version = "latest", exe = "convco" }
+"github:convco/convco" = "latest"
 
 [tasks.build]
 description = "Build the whole workspace"
