@@ -38,11 +38,25 @@ struct TokenResponse {
     #[serde(default)]
     refresh_token: Option<SecretString>,
     /// Lifetime of the access token, seconds.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_secs")]
     expires_in: Option<i64>,
     /// Lifetime of the login itself, seconds.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_secs")]
     refresh_token_expires_in: Option<i64>,
+}
+
+/// A number of seconds, however it is written, or `None` for anything else.
+/// By the time a reply is read the old refresh token is spent, so a lifetime
+/// in an unexpected form must not cost the tokens beside it.
+fn lenient_secs<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Option<i64>, D::Error> {
+    let value = serde_json::Value::deserialize(from)?;
+    let secs = match &value {
+        serde_json::Value::Number(n) => n.as_f64(),
+        serde_json::Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    };
+    // The cast saturates, and whoever uses this does too.
+    Ok(secs.filter(|s: &f64| s.is_finite()).map(|s| s as i64))
 }
 
 /// The token endpoint's error body (RFC 6749 §5.2). Carries no secret.
@@ -100,7 +114,7 @@ pub(crate) async fn exchange(
         return Ok(Renewed {
             access_token: parsed.access_token,
             refresh_token: parsed.refresh_token,
-            expires_at_ms: now + lifetime.saturating_mul(1000),
+            expires_at_ms: now.saturating_add(lifetime.saturating_mul(1000)),
             login_ends_at_ms: parsed
                 .refresh_token_expires_in
                 .filter(|secs| *secs > 0)

@@ -98,6 +98,13 @@ pub trait Authenticator: Send + Sync {
         let _ = (account, rejected);
         Err(AuthError::RefreshUnsupported)
     }
+
+    /// Get ready for the process to end: start no more renewals, and return
+    /// once those under way are stored. One cut off after the server granted
+    /// it would lose the login, because the token it spent no longer works.
+    ///
+    /// The daemon bounds how long it waits. The default has nothing to finish.
+    async fn settle(&self) {}
 }
 
 /// Performs one usage probe against the provider.

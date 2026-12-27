@@ -28,7 +28,7 @@ use teiryo_core::{
     ProviderAdapter, ProviderId, QuotaParser, QuotaWindow, RawResponse, RenderHint, WindowId,
     WindowPresenter,
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
 
 pub use parser::ASSUMED_SCHEMA;
 pub use refresh::DEFAULT_TOKEN_URL;
@@ -75,6 +75,10 @@ pub struct ClaudeAdapter {
     /// One persistent HTTP client per account — separate accounts must not
     /// share a connection pool; reuse across probes keeps connection fidelity.
     clients: Mutex<HashMap<AccountId, reqwest::Client>>,
+    /// Whether the process is about to end. Read-locked for the length of a
+    /// renewal, so that taking it for writing waits for those under way, and
+    /// keeps any more from starting.
+    stopping: RwLock<bool>,
 }
 
 /// What the adapter remembers between refreshes.
@@ -143,6 +147,7 @@ impl ClaudeAdapter {
             token_url: DEFAULT_TOKEN_URL.to_owned(),
             refreshes: Mutex::new(HashMap::new()),
             clients: Mutex::new(HashMap::new()),
+            stopping: RwLock::new(false),
         }
     }
 
@@ -296,6 +301,13 @@ impl teiryo_core::Authenticator for ClaudeAdapter {
             .client_for(&account.id)
             .await
             .map_err(|e| AuthError::Store(e.to_string()))?;
+        // Held until the renewed pair is stored; see `settle`.
+        let stopping = self.stopping.read().await;
+        if *stopping {
+            return Err(AuthError::Store(
+                "teiryod is stopping; the login is renewed after it starts again".into(),
+            ));
+        }
         let renewed = match refresh::exchange(&client, &self.token_url, &refresh_token).await {
             Ok(renewed) => renewed,
             Err(refresh::Failure::Rejected(message)) => {
@@ -344,6 +356,36 @@ impl teiryo_core::Authenticator for ClaudeAdapter {
             }
         }
         Ok(Credential::OAuthToken(access))
+    }
+
+    async fn settle(&self) {
+        *self.stopping.write().await = true;
+        // A renewal that could not be stored has its last chance now.
+        let states: Vec<_> = self
+            .refreshes
+            .lock()
+            .await
+            .iter()
+            .map(|(id, state)| (id.clone(), state.clone()))
+            .collect();
+        for (id, state) in states {
+            let mut state = state.lock().await;
+            let (true, Some(path)) = (state.unsaved.is_some(), self.store.path(&id)) else {
+                continue;
+            };
+            let stored = match FileLock::acquire(&lock_path(&path)).await {
+                Ok(_flock) => flush_unsaved(&path, &mut state).map(|_| ()),
+                Err(e) => Err(e),
+            };
+            if state.unsaved.is_some() {
+                let error = stored.err().map(|e| e.to_string());
+                tracing::error!(
+                    account = %id,
+                    error,
+                    "stopping with a renewed Claude login that cannot be stored; it needs a new sign-in"
+                );
+            }
+        }
     }
 }
 
@@ -673,6 +715,104 @@ mod refresh_tests {
         assert_eq!(
             written(&path)["claudeAiOauth"]["refreshToken"],
             "old-refresh"
+        );
+    }
+
+    /// The old refresh token is spent once a reply arrives, so a lifetime in a
+    /// form nobody expected costs its date and not the tokens.
+    #[tokio::test]
+    async fn an_odd_lifetime_does_not_cost_the_renewed_tokens() {
+        for (body, secs, ends) in [
+            (
+                r#"{"access_token":"new-access","refresh_token":"new-refresh","expires_in":28800.0,"refresh_token_expires_in":2592000.5}"#,
+                28_800,
+                Some(2_592_000),
+            ),
+            (
+                r#"{"access_token":"new-access","refresh_token":"new-refresh","expires_in":"7200","refresh_token_expires_in":{"x":1}}"#,
+                7_200,
+                None,
+            ),
+            (
+                r#"{"access_token":"new-access","refresh_token":"new-refresh","expires_in":null,"refresh_token_expires_in":null}"#,
+                3_600,
+                None,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = login_in(&dir);
+            std::fs::write(&path, EXPIRED).unwrap();
+            let (url, _, _) = endpoint(200, body, || {}).await;
+            adapter_for(&path, url)
+                .refresh_credential(&account(), None)
+                .await
+                .unwrap_or_else(|e| panic!("{body}: {e}"));
+            let doc = written(&path);
+            let oauth = &doc["claudeAiOauth"];
+            assert_eq!(oauth["refreshToken"], "new-refresh", "{body}");
+            let now = chrono::Utc::now().timestamp_millis();
+            let left = |field: &str| (oauth[field].as_i64().unwrap() - now) / 1000;
+            assert!((secs - 60..=secs).contains(&left("expiresAt")), "{body}");
+            match ends {
+                Some(ends) => {
+                    assert!((ends - 60..=ends).contains(&left("refreshTokenExpiresAt")));
+                }
+                None => assert_eq!(oauth["refreshTokenExpiresAt"], 4_102_444_800_000_i64),
+            }
+        }
+    }
+
+    /// Stopping waits for a renewal under way to be stored, and starts none.
+    #[tokio::test]
+    async fn settling_waits_for_a_renewal_and_allows_no_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = login_in(&dir);
+        std::fs::write(&path, EXPIRED).unwrap();
+        let (url, hits, _) = endpoint(200, RENEWED, || {}).await;
+        let adapter = adapter_for(&path, url);
+        let account = account();
+        let settle_once_asked = async {
+            while hits.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+            adapter.settle().await;
+            written(&path)
+        };
+        let (renewed, stored) = tokio::join!(
+            adapter.refresh_credential(&account, None),
+            settle_once_asked
+        );
+        assert_eq!(stored["claudeAiOauth"]["refreshToken"], "new-refresh");
+        assert_eq!(token(&renewed.unwrap()), "new-access");
+
+        std::fs::write(&path, EXPIRED).unwrap();
+        let err = expect_err(adapter.refresh_credential(&account, None).await);
+        assert!(err.to_string().contains("stopping"), "{err}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    /// A renewal held because it could not be written is written on the way
+    /// out, if it can be by then.
+    #[tokio::test]
+    async fn settling_stores_a_held_renewal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = login_in(&dir);
+        std::fs::write(&path, EXPIRED).unwrap();
+        let adapter = adapter_for(&path, String::new());
+        let state = adapter.refresh_state(&account().id).await;
+        state.lock().await.unsaved = Some(Unsaved {
+            renewed: credentials::Renewed {
+                access_token: SecretString::from("held"),
+                refresh_token: Some(SecretString::from("held-refresh")),
+                expires_at_ms: i64::MAX,
+                login_ends_at_ms: None,
+            },
+            spent: SecretString::from("old-refresh"),
+        });
+        adapter.settle().await;
+        assert_eq!(
+            written(&path)["claudeAiOauth"]["refreshToken"],
+            "held-refresh"
         );
     }
 
