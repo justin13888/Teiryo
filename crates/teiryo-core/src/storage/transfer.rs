@@ -68,11 +68,17 @@ impl HistoryRange {
 /// window's reset moved to another weekday or hour before it was due.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LikelySwitch {
-    /// The last reading before it.
+    /// The last reading before it that has a reset.
     pub before: SwitchReading,
-    /// The first reading after it. Its `ts` is where the next account's part
-    /// of the history begins.
+    /// The first reading after it that has a reset. The next account's part
+    /// of the history begins at its `ts` at the latest.
     pub after: SwitchReading,
+    /// When the next account's part begins at the earliest: the first
+    /// successful poll after `before`.
+    pub earliest: DateTime<Utc>,
+    /// Successful polls from `earliest` until `after`. They show no reset, so
+    /// they may be either account's.
+    pub unclear: u64,
 }
 
 /// One side of a [`LikelySwitch`].
@@ -98,7 +104,12 @@ impl LikelySwitch {
             .rem_euclid(week);
         let rescheduled = moved > tolerance && moved < week - tolerance;
         let was_due = before.reset_at <= after.ts + RESET_TOLERANCE;
-        (rescheduled && !was_due).then_some(Self { before, after })
+        (rescheduled && !was_due).then_some(Self {
+            before,
+            after,
+            earliest: after.ts,
+            unclear: 0,
+        })
     }
 }
 
@@ -174,27 +185,42 @@ impl Storage {
     ) -> Result<Vec<LikelySwitch>, StorageError> {
         let storage = Storage::open(source)?;
         let (from, until) = range.millis();
-        // Readings without a reset have nothing to compare, and are passed
-        // over: an account that is not in use may publish none.
+        // Every successful poll, also one without the window.
         let mut stmt = storage.conn.prepare(&format!(
-            "SELECT e.ts, s.used, s.reset_at FROM quota_snapshot s
-             JOIN poll_event e ON e.id = s.poll_id
-             WHERE s.window_id = ?1 AND s.reset_at IS NOT NULL AND {SELECTED}
+            "SELECT e.ts, s.used, s.reset_at FROM poll_event e
+             LEFT JOIN quota_snapshot s ON s.poll_id = e.id AND s.window_id = ?1
+             WHERE e.error IS NULL AND {SELECTED}
              ORDER BY e.id"
         ))?;
-        let readings = stmt
-            .query_map(params![window.0, account.0, from, until], |row| {
-                Ok(SwitchReading {
-                    ts: millis_to_ts(row.get(0)?),
-                    used: row.get(1)?,
-                    reset_at: millis_to_ts(row.get(2)?),
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(readings
-            .windows(2)
-            .filter_map(|pair| LikelySwitch::between(pair[0], pair[1]))
-            .collect())
+        let mut rows = stmt.query(params![window.0, account.0, from, until])?;
+        let mut switches = Vec::new();
+        let mut before: Option<SwitchReading> = None;
+        // Polls without a reset have nothing to compare, as an account that
+        // is not in use may publish none. The first since `before`, and how
+        // many there are: a switch may have been at any of them.
+        let mut unclear: Option<(DateTime<Utc>, u64)> = None;
+        while let Some(row) = rows.next()? {
+            let ts = millis_to_ts(row.get(0)?);
+            let Some(reset_at) = row.get::<_, Option<i64>>(2)? else {
+                unclear = Some(unclear.map_or((ts, 1), |(first, n)| (first, n + 1)));
+                continue;
+            };
+            let after = SwitchReading {
+                ts,
+                used: row.get(1)?,
+                reset_at: millis_to_ts(reset_at),
+            };
+            let switch = before.and_then(|before| LikelySwitch::between(before, after));
+            if let Some(mut switch) = switch {
+                if let Some((first, n)) = unclear {
+                    (switch.earliest, switch.unclear) = (first, n);
+                }
+                switches.push(switch);
+            }
+            before = Some(after);
+            unclear = None;
+        }
+        Ok(switches)
     }
 
     /// Add the account row if there is none, leaving an existing one alone.
@@ -1096,15 +1122,48 @@ mod tests {
         assert!(LikelySwitch::between(reading(at(100)), reading(at(90))).is_some());
     }
 
-    /// An account without a published reset between two that have one.
+    /// The polls in between may be either account's, so the first of them is
+    /// the earliest point of the switch: also where the weekly window itself
+    /// is missing, but not where the poll failed.
     #[test]
     fn a_switch_is_found_across_readings_without_a_reset() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("source.db");
         readings(
             &path,
-            &[(0, 40.0, Some(100)), (1, 0.0, None), (2, 1.0, Some(170))],
+            &[
+                (-1, 39.0, None),
+                (0, 40.0, Some(100)),
+                (1, 0.0, Some(100)),
+                (2, 0.0, None),
+                (3, 0.0, None),
+                (4, 1.0, Some(170)),
+                (5, 41.0, Some(100)),
+            ],
         );
-        assert_eq!(switches(&path, &HistoryRange::default()), [(at(0), at(2))]);
+        let db = Connection::open(&path).unwrap();
+        let hour = |hour| ts_to_millis(at(hour));
+        db.execute(
+            "UPDATE poll_event SET error = 'timeout' WHERE ts = ?1",
+            [hour(1)],
+        )
+        .unwrap();
+        db.execute(
+            "DELETE FROM quota_snapshot
+             WHERE poll_id IN (SELECT id FROM poll_event WHERE ts IN (?1, ?2))",
+            [hour(1), hour(2)],
+        )
+        .unwrap();
+        let found: Vec<_> = Storage::likely_switches(
+            &path,
+            &AccountId::from("claude:default"),
+            &WindowId::from("weekly"),
+            &HistoryRange::default(),
+        )
+        .unwrap()
+        .into_iter()
+        .map(|s| (s.before.ts, s.earliest, s.unclear, s.after.ts))
+        .collect();
+        assert_eq!(found, [(at(0), at(2), 2, at(4)), (at(4), at(5), 0, at(5))]);
     }
 }

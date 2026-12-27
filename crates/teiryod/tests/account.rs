@@ -595,6 +595,67 @@ fn a_history_of_two_accounts_is_warned_about_and_imported_in_parts() {
     }
 }
 
+/// The other account shows no weekly reset at first. The warning also gives
+/// the first poll without one, and a split there leaves no false reset.
+#[test]
+fn a_switch_to_an_account_without_a_reset_yet_can_be_split_at_its_first_poll() {
+    let scratch = Scratch::new();
+    let dir = scratch.path("backup");
+    let at = |hour| Utc.with_ymd_and_hms(2026, 1, 5, hour, 0, 0).unwrap();
+    let week = |hours| Some(at(0) + chrono::Duration::hours(hours));
+    let polls = [
+        (at(0), 40.0, week(100)),
+        (at(1), 0.0, None),
+        (at(2), 1.0, week(170)),
+    ];
+    drop(backup_of(&dir, HOME_UUID, polls));
+    let dir = dir.to_str().unwrap();
+
+    let out = scratch.ok(&["import", dir, "--dry-run"]);
+    assert!(
+        out.contains("(the last reading with a reset before: "),
+        "{out}"
+    );
+    let (_, early) = out.split_once("or as early as ").expect(&out);
+    let (early, rest) = early.split_once(',').unwrap();
+    assert!(rest.contains("show no weekly reset: 1\n"), "{out}");
+    assert_eq!(DateTime::parse_from_rfc3339(early).unwrap(), at(1));
+
+    let out = scratch.ok(&["import", dir, "--until", early]);
+    assert!(out.starts_with("Imported 1 polls"), "{out}");
+    let work_id = id_of(WORK_UUID);
+    let out = scratch.ok(&["import", dir, "--from", early, "--into", &work_id]);
+    assert!(out.starts_with("Imported 2 polls"), "{out}");
+    assert!(out.contains("before --from: 1"), "{out}");
+    let storage = Storage::open(&scratch.data().join("teiryo.db")).unwrap();
+    for uuid in [HOME_UUID, WORK_UUID] {
+        let id = AccountId(id_of(uuid));
+        let resets = storage.rollovers(&id, None, at(0), at(23)).unwrap();
+        assert!(resets.is_empty(), "{resets:?}");
+    }
+}
+
+/// Of a database of several accounts, a part is reported only for those with
+/// polls in it.
+#[test]
+fn a_part_does_not_mention_accounts_without_polls_in_it() {
+    let scratch = Scratch::new();
+    let at = |hour| Utc.with_ymd_and_hms(2026, 1, 5, hour, 0, 0).unwrap();
+    for (uuid, name, hour) in [(HOME_UUID, "home", 0), (WORK_UUID, "work", 10)] {
+        let dir = scratch.path(name);
+        drop(backup_of(&dir, uuid, [(at(hour), 5.0, None)]));
+        scratch.ok(&["import", dir.to_str().unwrap()]);
+    }
+    let copy = scratch.path("copy");
+    std::fs::rename(scratch.data(), &copy).unwrap();
+    let until = at(5).to_rfc3339();
+    let out = scratch.ok(&["import", copy.to_str().unwrap(), "--until", &until]);
+    assert!(out.starts_with("Imported 1 polls"), "{out}");
+    assert!(out.contains(&id_of(HOME_UUID)), "{out}");
+    assert!(!out.contains(&id_of(WORK_UUID)), "{out}");
+    assert!(!out.contains("Already had"), "{out}");
+}
+
 /// The warning does not stop an import, and says that it is done. One whose
 /// owner a sign-in named is not doubted.
 #[test]

@@ -684,10 +684,16 @@ fn switch_warning(switches: &[LikelySwitch], dry_run: bool) -> String {
         "\n  Warning: this may be the history of more than one account. Its weekly reset moved \
          before it was due, as when Claude Code is switched to another account, at:",
     );
-    for LikelySwitch { before, after } in switches {
+    for switch in switches {
+        let LikelySwitch { before, after, .. } = switch;
+        let which = if switch.unclear > 0 {
+            "the last reading with a reset before"
+        } else {
+            "the reading before"
+        };
         let _ = write!(
             out,
-            "\n    {} (the reading before: {})\n      reset {} -> {}, used {:.0}% -> {:.0}%",
+            "\n    {} ({which}: {})\n      reset {} -> {}, used {:.0}% -> {:.0}%",
             exact(after.ts),
             exact(before.ts),
             reset(before.reset_at),
@@ -695,6 +701,14 @@ fn switch_warning(switches: &[LikelySwitch], dry_run: bool) -> String {
             before.used,
             after.used
         );
+        if switch.unclear > 0 {
+            let _ = write!(
+                out,
+                "\n      or as early as {}, as polls from then on show no weekly reset: {}",
+                exact(switch.earliest),
+                switch.unclear
+            );
+        }
     }
     out.push_str(
         "\n  If so, import each part by itself, with these times as --from and --until and its \

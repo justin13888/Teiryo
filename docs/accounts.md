@@ -78,7 +78,7 @@ systemctl --user start teiryod   # if it is a service; otherwise open teiryo
 
 ### A history that mixes accounts
 
-Versions that read `~/.claude` recorded every login as one account. If a user's Claude Code was ever switched to another account, that history mixes both. `import` warns where this is likely: where the weekly reset moved to another weekday or hour before it was due. It cannot see every switch, since two accounts may reset at the same time, and a reset that Anthropic rescheduled looks like one. So it only warns, and imports the history as asked.
+Versions that read `~/.claude` recorded every login as one account. If a user's Claude Code was ever switched to another account, that history mixes both. `import` warns where this is likely: where the weekly reset moved to another weekday or hour before it was due. It cannot see every switch, since two accounts may reset at the same time or one may show no weekly reset, and a reset that Anthropic rescheduled looks like one. So it only warns, and imports the history as asked.
 
 **Use `--dry-run` first:** an import into the wrong account can only be undone by restoring a copy of teiryo's own `teiryo.db*`. Then import each part by itself, with the times the warning gives:
 
@@ -89,6 +89,7 @@ teiryod account import DIR --from 2026-03-04T21:40:11.873+01:00
 ```
 
 - A part starts at `--from` and ends just before `--until`, so parts that share a time share no poll. Leave one out for the beginning or the end of the history.
+- An account that is not in use may show no weekly reset, so the switch may have been before the first reset that differs. The warning then also gives the first poll without a reset ("or as early as"). Use that time unless you know that the switch was later: a week that is under way normally has a reset.
 - A time without an offset, such as `2026-03-02` or `2026-03-02T09:14`, is local.
 - `--into` may name an account other than the one in `identity.json` here. Without it, a part is imported as that one. For an account that is not known yet, use its full id (`claude:ACCOUNT_UUID:ORGANIZATION_UUID`) or a made-up `claude:NAME`.
 - Resets that were seen only against a poll before `--from` are left out. After a switch, they compare one account with another and never happened.
