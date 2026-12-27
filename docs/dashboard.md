@@ -13,7 +13,7 @@ Two defects drove it:
   "am I about to be blocked, and by which limit?" is answerable at a glance.
   Worse, the raw `used` series falls diagonally through each reset, drawing a
   descent that never happened.
-- `claude:default` is a constant. The credentials file behind it can be
+- `claude:default` was a constant. The credentials file behind it could be
   replaced by a different login — different account, different org, different
   rate-limit tier — with no signal, silently splicing two accounts' quota into
   one series.
@@ -146,7 +146,7 @@ The six derived fields, and why each is not the others:
 Fields are appended only while they fit, so a narrow terminal sheds them from
 the right, `pace` last; a field with an interval first drops the interval and
 keeps its value. The whole continuation line is dropped when the row is
-a superseded account's, or when height is tight (bars survive, detail lines go
+an archived account's, or when height is tight (bars survive, detail lines go
 first) — in which case `pace` returns to a column on the gauge line.
 
 ### What `now` is measured over, and how sure it is
@@ -414,10 +414,9 @@ Sideways scrolling, which `j`/`k` used to do on this tab, moves to `<`/`>`.
 
 ## Credential identity
 
-A credential change produces a **new account**, so history can never silently
-mix two logins. The account id must therefore be stable across ordinary token
-refresh — which rules out hashing the access token (rotates every few hours)
-and makes the refresh token a poor anchor too.
+A login belongs to an account, and history to the account rather than to the
+login: signing in again goes on with the same history, and signing in to
+another account can never splice two into one series.
 
 Identity comes from `GET {base}/api/oauth/profile`, verified to return:
 
@@ -430,50 +429,42 @@ Identity comes from `GET {base}/api/oauth/profile`, verified to return:
 }
 ```
 
-- **Account id**: `claude:{first 8 of account.uuid}`, e.g. `claude:b5a098c4`.
-  Stable across refresh, re-login as the same user, and machine moves.
-- **Label**: derived for display — `max-20x · b5a098c4`, from
-  `organization.rate_limit_tier` — but *not* part of the id. A plan upgrade
-  must not fork the history.
-- **Caching**: profile is fetched only when the credentials file's mtime or
-  token changes, never per poll. `/api/oauth/usage` already returns **429**
-  under the current cadence; a second per-poll request would make that worse.
-- **Fallback**: if profile is unreachable (404/network), fall back to
-  `sha256(refresh_token)[..8]` and mark the account `identity: derived` so the
-  UI can explain a split that may be spurious.
+- **Account id**: `claude:{account.uuid}:{organization.uuid}`, in full. Stable
+  across token renewal, a new login, and machine moves. The organization is
+  part of it because one person can belong to several, each with its own quota.
+- **Label**: what the user calls it, changeable at any time and never part of
+  the id. It starts out as the account's email, which is therefore stored,
+  locally only: in the login's file, and as the label in the database. An
+  earlier version of this design ruled that out, but with several accounts a
+  tier and a piece of a uuid do not tell the user which is which. `teiryod
+  account label` replaces it.
+- **When**: once, during `teiryod account add`, before anything is stored. A
+  login that cannot be identified is refused rather than kept under a guess, so
+  the daemon never needs the endpoint while polling.
 
-`email` and `display_name` are personal data and are neither stored nor
-rendered; the uuid and tier are sufficient to tell accounts apart.
+See [providers.md](providers.md) for the store and [accounts.md](accounts.md)
+for the commands.
 
-### Storage
+### Archived accounts
 
-```sql
-ALTER TABLE account ADD COLUMN org_uuid TEXT;          -- organization.uuid
-ALTER TABLE account ADD COLUMN rate_limit_tier TEXT;   -- display + tier-change detection
-ALTER TABLE account ADD COLUMN identity TEXT NOT NULL DEFAULT 'profile'; -- 'profile' | 'derived'
-ALTER TABLE account ADD COLUMN first_seen INTEGER;
-ALTER TABLE account ADD COLUMN last_seen INTEGER;      -- drives the dimmed-row state
-```
-
-No separate `credential` table: with the change modelled as a new account, the
-account row *is* the credential record. `poll_event.account_id` already carries
-the association, so every historical point is attributable without a new FK.
-
-`last_seen` updates on each successful poll. Existing `claude:default` rows are
-left alone — they are pre-identity history, shown as a superseded account.
-
-### Superseded accounts
-
-Kept visible, dimmed, below the live one, with history still chartable:
+An account with recorded history and no login: removed, imported, or the
+`claude:default` of versions that borrowed Claude Code's login. Kept visible,
+dimmed, below the live ones, with its last readings and no reset or pace, since
+those windows are long over:
 
 ```
- claude/max-20x · a1b2                       ● live
-   Session — 5 hour  ██████░░░░ 62%
+ claude/home   last poll ok · 3 windows  12s ago
+   Session — 5 hour  ██████░░░░ 62%  ⟳ 2h 10m
    …
- claude/max-5x · 9f3c                  last seen 2h ago
-   Session — 5 hour  ░░░░░░░░░░ —
-   (history preserved, press ↵ to chart)
+ claude/old    archived · last reading 2026-10-02
+   Session — 5 hour  ██░░░░░░░░ 20%
 ```
 
-Nothing is auto-hidden and nothing vanishes; a login switch is visible as a
-state of the dashboard rather than as an unexplained discontinuity.
+Its chart starts at that last reading instead of the present. It counts for
+nothing in the header, and a refresh-all skips it. Nothing is auto-hidden: it
+goes when its history is merged into another account.
+
+### A login about to end
+
+From 7 days before `login_ends_at`, the account's row says so and names the
+command that renews it. Only the user can.

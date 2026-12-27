@@ -62,7 +62,7 @@ mod wire_fingerprint {
     /// not repin the hash on its own: bump `PROTOCOL_VERSION` by 1, update
     /// `docs/protocol.md` and the golden hello bytes in `handshake.rs`, and
     /// then repin both halves of this pair to what the failure prints.
-    const WIRE_FINGERPRINT: (u16, u64) = (10, 0xc82b_5553_fb5d_2f51);
+    const WIRE_FINGERPRINT: (u16, u64) = (11, 0x94fd_775b_e60c_b11c);
 
     /// 64-bit FNV-1a. Inline rather than a dependency: it only has to be
     /// deterministic across builds and platforms, not collision resistant.
@@ -254,6 +254,7 @@ mod wire_fingerprint {
                     interval_secs: 120,
                     next_poll_at: Some(at(7, 47)),
                 },
+                login_ends_at: Some(at(23, 0)),
             }]),
             Response::PollAccepted {
                 poll_id: poll_id(2),
@@ -322,6 +323,13 @@ mod wire_fingerprint {
                         last_error: None,
                         last_poll_ts: None,
                         schedule: PollSchedule::Unregistered,
+                    },
+                    AccountHealth {
+                        account: account(),
+                        consecutive_failures: 0,
+                        last_error: None,
+                        last_poll_ts: Some(at(7, 45)),
+                        schedule: PollSchedule::Archived,
                     },
                     AccountHealth {
                         account: account(),

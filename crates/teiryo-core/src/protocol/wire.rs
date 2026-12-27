@@ -173,6 +173,10 @@ pub struct AccountStatus {
     pub configured_interval_secs: u32,
     /// What the account's poll task is doing, as the scheduler decided it.
     pub schedule: PollSchedule,
+    /// When the account's login ends for good and the user has to sign in
+    /// again, whatever the daemon renews until then. `None` when the provider
+    /// does not say, and for an archived account.
+    pub login_ends_at: Option<DateTime<Utc>>,
 }
 
 /// What one account's poll task is doing. Decided by the daemon's scheduler
@@ -202,6 +206,9 @@ pub enum PollSchedule {
     Disabled,
     /// No poll task is registered for the account.
     Unregistered,
+    /// The account has recorded history and no login, so it is not polled.
+    /// Its windows are the last ones read, however long ago.
+    Archived,
 }
 
 impl PollSchedule {

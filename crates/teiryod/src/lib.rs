@@ -1,6 +1,7 @@
 //! Daemon internals, exposed as a library so integration tests can drive the
 //! server without exec'ing the binary. `main.rs` is a thin wrapper.
 
+pub mod account;
 pub mod bridge;
 pub mod config;
 pub mod paths;
@@ -11,12 +12,31 @@ pub mod watch;
 
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::Duration;
 
 use teiryo_core::{ProviderAdapter, Storage};
 use tokio::net::UnixListener;
 
 pub use config::Config;
 pub use state::Daemon;
+
+/// How long stopping waits for what may not be cut off. A little over what one
+/// request may take, and under what everything that stops a daemon gives it
+/// before killing it: 35 s in `replace_daemon`, `scripts/install.sh` and
+/// `mise run uninstall`, 45 s in the systemd unit.
+const SETTLE_LIMIT: Duration = Duration::from_secs(32);
+
+/// Let every adapter finish what must not be cut off, within a limit.
+pub async fn settle(adapters: &[Rc<dyn ProviderAdapter>]) {
+    let all = async {
+        for adapter in adapters {
+            adapter.settle().await;
+        }
+    };
+    if tokio::time::timeout(SETTLE_LIMIT, all).await.is_err() {
+        tracing::warn!("stopping although a login may be being renewed");
+    }
+}
 
 /// Run the daemon: load config, discover accounts, spawn pollers, watch
 /// `config.toml`, and serve the socket until a `Shutdown` request or an
@@ -41,31 +61,13 @@ pub async fn run(
         // accounts and no poll task, so enabling it later could not take
         // effect without a daemon restart. Polling — not discovery — is what
         // `enabled` gates, in the poll task itself.
-        let accounts = match adapter.discover_accounts().await {
-            Ok(accounts) => accounts,
-            Err(e) => {
-                tracing::warn!(provider, error = %e, "account discovery failed");
-                daemon
-                    .state
-                    .borrow_mut()
-                    .discovery_errors
-                    .insert(provider.clone(), e.to_string());
-                // A login that appears later must still be picked up.
-                scheduler::spawn_rediscovery(&daemon, adapter);
-                continue;
-            }
-        };
-        if accounts.is_empty() {
-            tracing::info!(provider, "no accounts discovered");
-            scheduler::spawn_rediscovery(&daemon, adapter);
-            continue;
-        }
         if !daemon.state.borrow().config.provider_enabled(&provider) {
             tracing::info!(provider, "provider disabled in config; not polling");
         }
-        for account in accounts {
-            scheduler::start_account(&daemon, &adapter, account);
-        }
+        let found = adapter.discover_accounts().await;
+        scheduler::reconcile(&daemon, &adapter, found);
+        // Accounts added or removed later must be picked up too.
+        scheduler::spawn_rediscovery(&daemon, adapter);
     }
 
     tokio::task::spawn_local(watch::watch_config(daemon.clone(), config_path, applied));

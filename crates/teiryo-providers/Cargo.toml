@@ -16,12 +16,15 @@ reqwest.workspace = true
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# Claude Code names a config directory's Keychain item after its SHA-256.
+sha2 = "0.10"
+# The private directory a sign-in runs in, deleted however it ends.
+tempfile = "3"
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-tempfile = "3"
 # The parser's operator signal is a `tracing` warning, so asserting it needs a
 # subscriber to capture. Without one those warnings are executed and checked by
 # nothing — deleting them left the whole suite green.

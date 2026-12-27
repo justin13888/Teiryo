@@ -609,6 +609,11 @@ const SCHEDULE_GRACE: chrono::Duration = chrono::Duration::seconds(2);
 /// started at the deadline may take a while to report.
 const SCHEDULE_REASK: chrono::Duration = chrono::Duration::seconds(10);
 
+/// Whether an account has only a history: no login, so no new readings.
+pub fn is_archived(status: &AccountStatus) -> bool {
+    status.schedule == teiryo_core::PollSchedule::Archived
+}
+
 impl App {
     /// Fresh app with no data yet.
     pub fn new() -> Self {
@@ -675,11 +680,32 @@ impl App {
         (!failures.is_empty()).then(|| failures.join("; "))
     }
 
-    /// Replace statuses (sorted for stable display), keeping the selection
+    /// The accounts with a login: all but the archived ones.
+    pub fn live(&self) -> impl Iterator<Item = &AccountStatus> {
+        self.statuses.iter().filter(|s| !is_archived(s))
+    }
+
+    /// What to call an account that only an id is known of: its label, or the
+    /// id of one the daemon no longer has.
+    pub fn account_name(&self, id: &AccountId) -> String {
+        self.statuses
+            .iter()
+            .find(|s| s.account.id == *id)
+            .map_or_else(|| id.to_string(), |s| s.account.label.clone())
+    }
+
+    /// Replace statuses (sorted for stable display, archived accounts last),
+    /// keeping the selection
     /// pinned to the same account/window where it still exists.
     pub fn set_statuses(&mut self, mut statuses: Vec<AccountStatus>) {
-        statuses.sort_by(|a, b| {
-            (&a.account.provider, &a.account.label).cmp(&(&b.account.provider, &b.account.label))
+        statuses.sort_by_cached_key(|s| {
+            let account = s.account.clone();
+            (
+                is_archived(s),
+                account.provider,
+                account.label,
+                account.id.0,
+            )
         });
         let previous_index = self.selected_index();
         self.statuses_fetched_at = Some(Utc::now());
@@ -711,7 +737,11 @@ impl App {
             // account with *no* windows yet. Pinning to the header row then
             // would leave it selected once the windows finally arrive, since
             // the header itself never stops resolving.
-            self.selection = self.selection_at(self.first_window_row().unwrap_or(0));
+            let default = self.selection_at(self.first_window_row().unwrap_or(0));
+            if default != self.selection {
+                self.selection = default;
+                self.trend_pan_secs = self.trend_home_secs();
+            }
         }
         self.sync_list_state();
     }
@@ -780,12 +810,21 @@ impl App {
             // its own history, which may not even reach back that far, so
             // carrying the offset across would open the new chart on empty
             // time rather than on its data.
-            self.trend_pan_secs = 0;
+            self.selection = target;
+            self.trend_pan_secs = self.trend_home_secs();
             self.inspect = None;
         }
-        self.selection = target;
         self.user_moved = true;
         self.sync_list_state();
+    }
+
+    /// How far back the selected window's chart starts out: at the present,
+    /// or at the last reading of an archived account, which has none since.
+    fn trend_home_secs(&self) -> i64 {
+        self.selected_window()
+            .filter(|(status, _)| is_archived(status))
+            .and_then(|(status, _)| status.last_success)
+            .map_or(0, |last| (Utc::now() - last).num_seconds().max(0))
     }
 
     fn sync_list_state(&mut self) {
@@ -1109,7 +1148,7 @@ impl App {
             // Back to the present is a pan, and a pan puts the cursor away.
             self.inspect = None;
         }
-        self.trend_pan_secs = 0;
+        self.trend_pan_secs = self.trend_home_secs();
         self.detail_hscroll = 0;
         if panned {
             Action::ReloadDetail
@@ -1400,13 +1439,10 @@ impl App {
         Action::None
     }
 
-    /// Distinct providers currently displayed.
+    /// Distinct providers with an account to poll.
     fn providers(&self) -> Vec<ProviderId> {
-        let mut providers: Vec<ProviderId> = self
-            .statuses
-            .iter()
-            .map(|s| s.account.provider.clone())
-            .collect();
+        let mut providers: Vec<ProviderId> =
+            self.live().map(|s| s.account.provider.clone()).collect();
         providers.sort();
         providers.dedup();
         providers
@@ -1797,13 +1833,13 @@ impl App {
             KeyCode::Char('[') => {
                 self.inspect = None;
                 self.range = self.range.shift(-1);
-                self.trend_pan_secs = 0;
+                self.trend_pan_secs = self.trend_home_secs();
                 Action::ReloadDetail
             }
             KeyCode::Char(']') => {
                 self.inspect = None;
                 self.range = self.range.shift(1);
-                self.trend_pan_secs = 0;
+                self.trend_pan_secs = self.trend_home_secs();
                 Action::ReloadDetail
             }
             KeyCode::Char('v') => self.set_trend_view(self.trend_view.shift(1)),
@@ -1859,8 +1895,9 @@ impl App {
                 None => Action::None,
             },
             KeyCode::Char('R') => {
-                for status in &self.statuses {
-                    self.polling.insert(status.account.id.clone(), None);
+                let live: Vec<AccountId> = self.live().map(|s| s.account.id.clone()).collect();
+                for id in live {
+                    self.mark_polling(id);
                 }
                 Action::Send(
                     self.providers()
@@ -1978,6 +2015,7 @@ mod tests {
                 interval_secs: 60,
                 next_poll_at: None,
             },
+            login_ends_at: None,
         }
     }
 
@@ -2227,6 +2265,56 @@ mod tests {
             Action::Send(_)
         ));
         assert_eq!(app.polling.len(), 1);
+    }
+
+    fn archived(label: &str, last: DateTime<Utc>) -> AccountStatus {
+        AccountStatus {
+            schedule: teiryo_core::PollSchedule::Archived,
+            last_success: Some(last),
+            ..status("claude", label, 1)
+        }
+    }
+
+    #[test]
+    fn archived_accounts_come_last_and_are_left_out_of_a_refresh() {
+        let last = Utc::now() - Duration::days(30);
+        let mut app = App::new();
+        app.set_statuses(vec![archived("a", last), status("claude", "b", 1)]);
+        let labels: Vec<_> = app
+            .statuses
+            .iter()
+            .map(|s| s.account.label.as_str())
+            .collect();
+        assert_eq!(labels, ["b", "a"]);
+        assert!(matches!(app.handle_key(key('R')), Action::Send(r) if r.len() == 1));
+        let polled: Vec<_> = app.polling.keys().map(|id| id.0.as_str()).collect();
+        assert_eq!(polled, ["claude:b"]);
+
+        app.set_statuses(vec![archived("a", last)]);
+        assert!(matches!(app.handle_key(key('R')), Action::Send(r) if r.is_empty()));
+    }
+
+    /// The present is empty for an account not read in a month, so its chart
+    /// opens where its readings end, and "home" brings it back there.
+    #[test]
+    fn an_archived_accounts_chart_starts_at_its_last_reading() {
+        let last = Utc::now() - Duration::days(30);
+        let at_last = |app: &App| {
+            let off = app.trend_until(Utc::now()) - last;
+            assert!(off.num_seconds().abs() <= 2, "{off} off the last reading");
+        };
+        let mut app = App::new();
+        app.set_statuses(vec![archived("a", last)]);
+        at_last(&app);
+
+        app.set_statuses(vec![status("claude", "b", 1), archived("a", last)]);
+        assert_eq!(app.trend_pan_secs, 0, "a live account opened on the past");
+        app.select(3);
+        at_last(&app);
+        app.handle_key(key(']'));
+        at_last(&app);
+        app.select(1);
+        assert_eq!(app.trend_pan_secs, 0);
     }
 
     #[test]

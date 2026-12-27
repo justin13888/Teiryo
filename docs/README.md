@@ -8,6 +8,7 @@ Teiryo is two binaries: `teiryod`, a headless Rust daemon that polls LLM subscri
 
 | Document | Contents |
 | --- | --- |
+| [accounts.md](accounts.md) | For users: signing in, running all the time, importing and merging history |
 | [architecture.md](architecture.md) | Process model, crate layout, scheduler, runtime, HTTP, config, logging |
 | [protocol.md](protocol.md) | Handshake, framing, serialization, wire protocol, versioning, TUI interaction mapping |
 | [domain.md](domain.md) | Domain types and SQLite storage schema |

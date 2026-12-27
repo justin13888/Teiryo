@@ -2,7 +2,7 @@
 rust = { version = "stable", components = "rustfmt,clippy" }
 hk = "latest"
 pkl = "latest"
-"ubi:convco/convco" = { version = "latest", exe = "convco" }
+"github:convco/convco" = "latest"
 
 [tasks.build]
 description = "Build the whole workspace"
@@ -103,6 +103,28 @@ live_daemon_pids() {
   done
 }
 
+# The service scripts/install.sh --service wrote, which would start it again.
+unit="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/teiryod.service"
+if [ -f "$unit" ] && sed -n 1p "$unit" | grep -q "^# Written by Teiryo's scripts/install.sh"; then
+  echo "uninstall: removing the teiryod service"
+  # `su` and `sudo` leave this unset, though the session it names may be there.
+  if [ -z "${XDG_RUNTIME_DIR:-}" ] && [ -w "/run/user/$uid" ]; then
+    export XDG_RUNTIME_DIR="/run/user/$uid"
+  fi
+  if systemctl --user --quiet disable --now teiryod.service; then
+    rm -f "$unit"
+    systemctl --user daemon-reload || true
+  else
+    # The link that would start it is removed by hand.
+    rm -f "$(dirname "$unit")/default.target.wants/teiryod.service" "$unit"
+    if pgrep -u "$uid" -x systemd >/dev/null 2>&1; then
+      echo "uninstall: warning: this user's systemd is running but cannot be reached, and goes on" >&2
+      echo "uninstall: warning: trying to start teiryod; log in as this user and run:" >&2
+      echo "uninstall: warning:   systemctl --user stop teiryod; systemctl --user daemon-reload" >&2
+    fi
+  fi
+fi
+
 pids=$(live_daemon_pids)
 if [ -n "$pids" ]; then
   echo "uninstall: stopping the running teiryod"
@@ -110,7 +132,8 @@ if [ -n "$pids" ]; then
   waited=0
   while [ -n "$(live_daemon_pids)" ]; do
     waited=$((waited + 1))
-    if [ "$waited" -gt 50 ]; then
+    # As in scripts/install.sh: a login being renewed is finished first.
+    if [ "$waited" -gt 350 ]; then
       kill -KILL $(live_daemon_pids) 2>/dev/null || true
       break
     fi

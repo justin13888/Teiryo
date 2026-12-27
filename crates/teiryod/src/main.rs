@@ -8,7 +8,7 @@ use std::rc::Rc;
 use anyhow::Context;
 use teiryo_core::version::{Action, Flag};
 use teiryo_core::{ProviderAdapter, Storage};
-use teiryod::paths::{bind_socket, BindOutcome, Paths};
+use teiryod::paths::{bind_socket, history_lock, BindOutcome, HistoryUse, Paths};
 use tokio::signal::unix::{signal, Signal, SignalKind};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -43,17 +43,30 @@ const BRIDGE: Flag = Flag {
            needed (what `teiryo --ssh` runs on the remote host)",
 };
 
+/// Its arguments are [`teiryod::account`]'s own, so it is recognised before
+/// the flags are parsed; listed here for `--help`.
+const ACCOUNT: Flag = Flag {
+    long: "account",
+    value: None,
+    help: "Add, list and remove accounts, and import their history (see \
+           `teiryod account --help`)",
+};
+
 fn main() -> anyhow::Result<()> {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|arg| arg == ACCOUNT.long) {
+        std::process::exit(teiryod::account::main(args));
+    }
     // Before path resolution and the bind: `-V` must not start a daemon.
     match teiryo_core::version::handle_args_with(
         "teiryod",
         ABOUT,
         &teiryo_core::build_info!(),
-        &[BRIDGE, PRINT_SOCKET_PATH, PRINT_LOG_PATH],
+        &[ACCOUNT, BRIDGE, PRINT_SOCKET_PATH, PRINT_LOG_PATH],
     ) {
         Action::Run => {}
         Action::Exit(code) => std::process::exit(code),
-        // The first one given wins.
+        // The first one given wins. `account` is never first: it was handled.
         Action::Flags(given) => match given[0].long {
             long if long == BRIDGE.long => bridge(),
             long if long == PRINT_LOG_PATH.long => {
@@ -96,6 +109,10 @@ fn main() -> anyhow::Result<()> {
     };
     tracing::info!(socket = %paths.socket.display(), "teiryod listening");
 
+    // Kept until the end: `teiryod account import` and `merge` look for it.
+    let _history = history_lock(&paths.history_lock, HistoryUse::Shared)
+        .context("taking the history's lock")?
+        .context("`teiryod account` is moving history; start teiryod again when it is done")?;
     let storage = Storage::open(&paths.db).context("opening database")?;
     let adapters: Vec<Rc<dyn ProviderAdapter>> = teiryo_providers::registry()
         .into_iter()
@@ -108,18 +125,25 @@ fn main() -> anyhow::Result<()> {
         // the runtime — `from_std` panics if there is none.
         let listener = tokio::net::UnixListener::from_std(listener)
             .context("registering the socket with the runtime")?;
-        let serve = teiryod::run(listener, storage, adapters, paths.config.clone());
-        tokio::pin!(serve);
-        let daemon = tokio::select! {
-            daemon = &mut serve => Some(daemon),
+        let serve = teiryod::run(listener, storage, adapters.clone(), paths.config.clone());
+        // Either way the listener is gone after this, while the poll tasks go
+        // on for as long as this block does.
+        let _daemon = tokio::select! {
+            daemon = serve => Some(daemon),
             signal = signals.recv() => {
                 tracing::info!(signal, "signal received, shutting down");
                 None
             }
         };
-        // If a signal interrupted serve, we have no handle — nothing more to
-        // flush (storage writes are synchronous); just fall through.
-        drop(daemon);
+        // Storage writes are synchronous, so there is nothing to flush. What
+        // may not be cut off is a login's renewal. Only a user at a terminal
+        // may choose to: two clients replacing one daemon both send SIGTERM.
+        tokio::select! {
+            () = teiryod::settle(&adapters) => {}
+            _ = signals.interrupt.recv() => {
+                tracing::warn!("interrupted, stopping at once");
+            }
+        }
         anyhow::Ok(())
     });
 
