@@ -12,12 +12,31 @@ pub mod watch;
 
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::Duration;
 
 use teiryo_core::{ProviderAdapter, Storage};
 use tokio::net::UnixListener;
 
 pub use config::Config;
 pub use state::Daemon;
+
+/// How long stopping waits for what may not be cut off. A little over what one
+/// request may take, and under what everything that stops a daemon gives it
+/// before killing it: 35 s in `replace_daemon`, `scripts/install.sh` and
+/// `mise run uninstall`, 45 s in the systemd unit.
+const SETTLE_LIMIT: Duration = Duration::from_secs(32);
+
+/// Let every adapter finish what must not be cut off, within a limit.
+pub async fn settle(adapters: &[Rc<dyn ProviderAdapter>]) {
+    let all = async {
+        for adapter in adapters {
+            adapter.settle().await;
+        }
+    };
+    if tokio::time::timeout(SETTLE_LIMIT, all).await.is_err() {
+        tracing::warn!("stopping although a login may be being renewed");
+    }
+}
 
 /// Run the daemon: load config, discover accounts, spawn pollers, watch
 /// `config.toml`, and serve the socket until a `Shutdown` request or an

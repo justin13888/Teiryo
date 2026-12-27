@@ -16,6 +16,8 @@ pub struct Paths {
     pub socket: PathBuf,
     /// SQLite database file.
     pub db: PathBuf,
+    /// Lock on the database, beside it; see [`history_lock`].
+    pub history_lock: PathBuf,
     /// Log file.
     pub log: PathBuf,
     /// Config file (may not exist).
@@ -49,6 +51,7 @@ impl Paths {
         Ok(Self {
             socket: socket_path(),
             db: data.join("teiryo.db"),
+            history_lock: data.join("history.lock"),
             log: log_file(&data),
             config: config_dir.join("config.toml"),
         })
@@ -91,18 +94,48 @@ impl Drop for SocketGuard {
 }
 
 /// Take the instance lock beside `socket`, without blocking, and hold it for as
-/// long as the file is kept. `None` means another process holds it. The file is opened `O_NOFOLLOW`, so a symlink
-/// planted at the lock's name cannot redirect the create elsewhere.
+/// long as the file is kept. `None` means another process holds it.
 pub fn instance_lock(socket: &Path) -> io::Result<Option<File>> {
+    lock(&lock_path(socket), libc::LOCK_EX)
+}
+
+/// What a process does with the recorded history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryUse {
+    /// Adds to it, as any number of daemons may.
+    Shared,
+    /// Rewrites it, which must be known to be happening alone.
+    Alone,
+}
+
+/// Take the lock on the database at `path`, without blocking, and hold it for
+/// as long as the file is kept. `None` means another process's use of the
+/// history rules this one out.
+///
+/// The instance lock cannot answer that: it is in the runtime directory, so a
+/// process without `XDG_RUNTIME_DIR` looks at a different one.
+pub fn history_lock(path: &Path, using: HistoryUse) -> io::Result<Option<File>> {
+    lock(
+        path,
+        match using {
+            HistoryUse::Shared => libc::LOCK_SH,
+            HistoryUse::Alone => libc::LOCK_EX,
+        },
+    )
+}
+
+/// `flock` the file at `path`, creating it. It is opened `O_NOFOLLOW`, so a
+/// symlink planted at the lock's name cannot redirect the create elsewhere.
+fn lock(path: &Path, how: libc::c_int) -> io::Result<Option<File>> {
     let file = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(false)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
-        .open(lock_path(socket))?;
+        .open(path)?;
     // SAFETY: the descriptor is open for the duration of the call.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+    if unsafe { libc::flock(file.as_raw_fd(), how | libc::LOCK_NB) } == 0 {
         return Ok(Some(file));
     }
     let err = io::Error::last_os_error();

@@ -99,7 +99,9 @@ pub async fn connect_or_spawn(binary: &Path) -> Result<UnixStream, SpawnError> {
 }
 
 /// How long a daemon asked to stop with SIGTERM has before it is killed.
-const TERM_GRACE: Duration = Duration::from_secs(5);
+/// Normally it is gone at once; one renewing a login finishes that first, for
+/// which it allows itself a little less than this.
+const TERM_GRACE: Duration = Duration::from_secs(35);
 /// How long a killed daemon has to release its instance lock.
 const KILL_GRACE: Duration = Duration::from_secs(2);
 /// Delay between checks of the instance lock while a daemon stops.
