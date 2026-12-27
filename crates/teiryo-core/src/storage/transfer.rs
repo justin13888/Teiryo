@@ -86,12 +86,54 @@ impl Storage {
         Ok(())
     }
 
-    /// Copy the history in the database at `source` into this one, recorded
-    /// as `into`'s. With `dry_run`, everything is checked and nothing is kept.
+    /// The accounts with a history in the database at `source`, after bringing
+    /// it up to the current schema and checking that it is sound.
+    ///
+    /// `source` is opened for writing: **pass a copy**, never the only one.
+    pub fn accounts_recorded_in(source: &Path) -> Result<Vec<Account>, StorageError> {
+        // `open` would create a missing file, and import nothing from it.
+        if !source.is_file() {
+            return Err(StorageError::Transfer(format!(
+                "no database at {}",
+                source.display()
+            )));
+        }
+        let storage = Storage::open(source)?;
+        let verdict: String = storage
+            .conn
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+        if verdict != "ok" {
+            return Err(StorageError::Corrupt(verdict));
+        }
+        let mut stmt = storage.conn.prepare(
+            "SELECT DISTINCT e.account_id, e.provider, COALESCE(a.label, e.account_id)
+             FROM poll_event e LEFT JOIN account a ON a.id = e.account_id
+             ORDER BY e.account_id",
+        )?;
+        let found: Vec<Account> = stmt
+            .query_map([], |row| {
+                Ok(Account {
+                    id: AccountId(row.get(0)?),
+                    provider: row.get(1)?,
+                    label: row.get(2)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+        if found.is_empty() {
+            return Err(StorageError::Transfer(
+                "the database holds no history".into(),
+            ));
+        }
+        Ok(found)
+    }
+
+    /// Copy the history in the database at `source` into this one. `targets`
+    /// names every account recorded there and the one here, of the same
+    /// provider, that its history becomes. With `dry_run`, everything is
+    /// checked and nothing is kept.
     ///
     /// `source` is opened for writing, to bring an older schema up to date:
-    /// **pass a copy**, never the only one. It must hold the history of
-    /// exactly one account, of `into`'s provider.
+    /// **pass a copy**, never the only one.
     ///
     /// Safe to repeat: polls already here are skipped. A poll already here
     /// under a *different* account refuses the import, because the same
@@ -99,35 +141,70 @@ impl Storage {
     pub fn import_history(
         &mut self,
         source: &Path,
-        into: &Account,
+        targets: &[(AccountId, Account)],
         dry_run: bool,
-    ) -> Result<Transfer, StorageError> {
-        let from = prepare_source(source, into)?;
+    ) -> Result<Vec<Transfer>, StorageError> {
+        let recorded = Self::accounts_recorded_in(source)?;
+        for account in &recorded {
+            match targets.iter().find(|(from, _)| *from == account.id) {
+                None => {
+                    return Err(StorageError::Transfer(format!(
+                        "nothing says whose the history of {} is",
+                        account.id
+                    )))
+                }
+                Some((_, into)) if into.provider != account.provider => {
+                    return Err(StorageError::Transfer(format!(
+                        "the history is of a {} account, {} is not",
+                        account.provider, into.id
+                    )))
+                }
+                Some(_) => {}
+            }
+        }
         let path = source
             .to_str()
             .ok_or_else(|| StorageError::Transfer("the database path is not UTF-8".into()))?;
         self.conn
             .execute("ATTACH DATABASE ?1 AS source", params![path])?;
-        let result = self.copy_attached(&from, into, dry_run);
+        let result = self.copy_attached(targets, dry_run);
         // The transaction inside is over either way, so this only fails when
         // the connection itself has: report the import's own error first.
         let detached = self.conn.execute("DETACH DATABASE source", []);
-        let transfer = result?;
+        let transfers = result?;
         detached?;
-        Ok(transfer)
+        Ok(transfers)
     }
 
     fn copy_attached(
         &mut self,
+        targets: &[(AccountId, Account)],
+        dry_run: bool,
+    ) -> Result<Vec<Transfer>, StorageError> {
+        let tx = self.conn.transaction()?;
+        let transfers = targets
+            .iter()
+            .map(|(from, into)| Self::copy_account(&tx, from, into))
+            .collect::<Result<Vec<_>, _>>()?;
+        if dry_run {
+            tx.rollback()?;
+        } else {
+            tx.commit()?;
+        }
+        Ok(transfers)
+    }
+
+    /// Copy one account's history out of the attached `source`.
+    fn copy_account(
+        tx: &Connection,
         from: &AccountId,
         into: &Account,
-        dry_run: bool,
     ) -> Result<Transfer, StorageError> {
-        let tx = self.conn.transaction()?;
         let foreign: i64 = tx.query_row(
             "SELECT COUNT(*) FROM source.poll_event s
-             JOIN main.poll_event m ON m.id = s.id WHERE m.account_id <> ?1",
-            params![into.id.0],
+             JOIN main.poll_event m ON m.id = s.id
+             WHERE s.account_id = ?2 AND m.account_id <> ?1",
+            params![into.id.0, from.0],
             |row| row.get(0),
         )?;
         if foreign > 0 {
@@ -135,8 +212,8 @@ impl Storage {
                 "{foreign} of these polls are already recorded under another account"
             )));
         }
-        let source = extent_in(&tx, "source", from)?;
-        Self::ensure_account(&tx, into)?;
+        let source = extent_in(tx, "source", from)?;
+        Self::ensure_account(tx, into)?;
         let added = tx.execute(
             "INSERT INTO main.poll_event
                  (id, ts, provider, account_id, trigger, outcome, latency_ms, error)
@@ -168,27 +245,26 @@ impl Storage {
         // one brought it: the source may be deleted on the strength of this.
         let missing: i64 = tx.query_row(
             "SELECT
-               (SELECT COUNT(*) FROM source.poll_event s WHERE NOT EXISTS
+               (SELECT COUNT(*) FROM source.poll_event s
+                WHERE s.account_id = ?2 AND NOT EXISTS
                   (SELECT 1 FROM main.poll_event m WHERE m.id = s.id AND m.account_id = ?1))
-             + (SELECT COUNT(*) FROM source.quota_snapshot s WHERE NOT EXISTS
+             + (SELECT COUNT(*) FROM source.quota_snapshot s
+                JOIN source.poll_event e ON e.id = s.poll_id
+                WHERE e.account_id = ?2 AND NOT EXISTS
                   (SELECT 1 FROM main.quota_snapshot m
                    WHERE m.poll_id = s.poll_id AND m.window_id = s.window_id))
-             + (SELECT COUNT(*) FROM source.window_rollover s WHERE NOT EXISTS
+             + (SELECT COUNT(*) FROM source.window_rollover s
+                WHERE s.account_id = ?2 AND NOT EXISTS
                   (SELECT 1 FROM main.window_rollover m
                    WHERE m.poll_id = s.poll_id AND m.window_id = s.window_id
                      AND m.account_id = ?1))",
-            params![into.id.0],
+            params![into.id.0, from.0],
             |row| row.get(0),
         )?;
         if missing > 0 {
             return Err(StorageError::Transfer(format!(
                 "{missing} rows did not arrive; nothing was imported"
             )));
-        }
-        if dry_run {
-            tx.rollback()?;
-        } else {
-            tx.commit()?;
         }
         Ok(Transfer {
             from: from.clone(),
@@ -241,53 +317,6 @@ impl Storage {
             added: extent.polls,
             extent,
         })
-    }
-}
-
-/// Bring the database at `source` up to the current schema, check it is
-/// sound, and name the one account whose history it holds.
-fn prepare_source(source: &Path, into: &Account) -> Result<AccountId, StorageError> {
-    // `open` would create a missing file, and import nothing from it.
-    if !source.is_file() {
-        return Err(StorageError::Transfer(format!(
-            "no database at {}",
-            source.display()
-        )));
-    }
-    let storage = Storage::open(source)?;
-    let verdict: String = storage
-        .conn
-        .query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
-    if verdict != "ok" {
-        return Err(StorageError::Corrupt(verdict));
-    }
-    let mut stmt = storage
-        .conn
-        .prepare("SELECT DISTINCT account_id, provider FROM poll_event ORDER BY account_id")?;
-    let mut found: Vec<(String, String)> = stmt
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-        .collect::<Result<_, _>>()?;
-    match found.len() {
-        0 => Err(StorageError::Transfer(
-            "the database holds no history".into(),
-        )),
-        1 => {
-            let (account, provider) = found.remove(0);
-            if provider != into.provider {
-                return Err(StorageError::Transfer(format!(
-                    "the history is of a {provider} account, {} is not",
-                    into.id
-                )));
-            }
-            Ok(AccountId(account))
-        }
-        _ => {
-            let ids: Vec<_> = found.into_iter().map(|(id, _)| id).collect();
-            Err(StorageError::Transfer(format!(
-                "the database holds the history of several accounts: {}",
-                ids.join(", ")
-            )))
-        }
     }
 }
 
@@ -370,6 +399,19 @@ mod tests {
         path
     }
 
+    /// Import [`source`]'s one account as `into`.
+    fn import(
+        dest: &mut Storage,
+        path: &Path,
+        into: &Account,
+        dry_run: bool,
+    ) -> Result<Transfer, StorageError> {
+        let targets = [(AccountId::from("claude:default"), into.clone())];
+        let mut done = dest.import_history(path, &targets, dry_run)?;
+        assert_eq!(done.len(), 1);
+        Ok(done.remove(0))
+    }
+
     fn rollovers(storage: &Storage, id: &str) -> usize {
         let day = chrono::Duration::days(1);
         storage
@@ -390,9 +432,7 @@ mod tests {
         let mut dest = Storage::open(&dir.path().join("dest.db")).unwrap();
         record(&mut dest, "claude:other");
 
-        let done = dest
-            .import_history(&path, &account("claude:a:o"), false)
-            .unwrap();
+        let done = import(&mut dest, &path, &account("claude:a:o"), false).unwrap();
 
         assert_eq!(done.from, AccountId::from("claude:default"));
         assert_eq!(
@@ -428,9 +468,9 @@ mod tests {
         let mut dest = Storage::open_in_memory().unwrap();
         let mut into = account("claude:a:o");
         into.label = "mine".into();
-        dest.import_history(&path, &into, false).unwrap();
+        import(&mut dest, &path, &into, false).unwrap();
         into.label = "other".into();
-        let again = dest.import_history(&path, &into, false).unwrap();
+        let again = import(&mut dest, &path, &into, false).unwrap();
         assert_eq!((again.added, again.extent.polls), (0, 3));
         assert_eq!(dest.extent(&into.id).unwrap().polls, 3);
         assert_eq!(dest.accounts().unwrap()[0].label, "mine");
@@ -441,9 +481,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = source(dir.path());
         let mut dest = Storage::open_in_memory().unwrap();
-        let done = dest
-            .import_history(&path, &account("claude:a:o"), true)
-            .unwrap();
+        let done = import(&mut dest, &path, &account("claude:a:o"), true).unwrap();
         assert_eq!((done.added, done.extent.polls), (3, 3));
         assert!(dest.accounts().unwrap().is_empty());
         assert_eq!(
@@ -457,11 +495,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = source(dir.path());
         let mut dest = Storage::open_in_memory().unwrap();
-        dest.import_history(&path, &account("claude:a:o"), false)
-            .unwrap();
-        let err = dest
-            .import_history(&path, &account("claude:b:o"), false)
-            .unwrap_err();
+        import(&mut dest, &path, &account("claude:a:o"), false).unwrap();
+        let err = import(&mut dest, &path, &account("claude:b:o"), false).unwrap_err();
         assert!(err.to_string().contains("another account"), "{err}");
         assert_eq!(dest.accounts().unwrap().len(), 1);
         assert_eq!(
@@ -483,7 +518,7 @@ mod tests {
             )
             .unwrap();
         let into = account("claude:a:o");
-        assert!(dest.import_history(&path, &into, false).is_err());
+        assert!(import(&mut dest, &path, &into, false).is_err());
         assert!(dest.accounts().unwrap().is_empty());
         assert_eq!(dest.extent(&into.id).unwrap().polls, 0);
 
@@ -491,7 +526,7 @@ mod tests {
         dest.conn
             .execute_batch("DROP TRIGGER no_rollovers")
             .unwrap();
-        assert_eq!(dest.import_history(&path, &into, false).unwrap().added, 3);
+        assert_eq!(import(&mut dest, &path, &into, false).unwrap().added, 3);
     }
 
     /// Rows that silently do not arrive are an error too, not a short count.
@@ -507,7 +542,7 @@ mod tests {
             )
             .unwrap();
         let into = account("claude:a:o");
-        let err = dest.import_history(&path, &into, false).unwrap_err();
+        let err = import(&mut dest, &path, &into, false).unwrap_err();
         assert!(err.to_string().contains("2 rows"), "{err}");
         assert_eq!(dest.extent(&into.id).unwrap().polls, 0);
     }
@@ -521,18 +556,17 @@ mod tests {
             .execute_batch("ALTER TABLE window_rollover DROP COLUMN prev_observed_at")
             .unwrap();
         let mut dest = Storage::open_in_memory().unwrap();
-        dest.import_history(&path, &account("claude:a:o"), false)
-            .unwrap();
+        import(&mut dest, &path, &account("claude:a:o"), false).unwrap();
         assert_eq!(rollovers(&dest, "claude:a:o"), 1);
     }
 
     #[test]
-    fn a_source_that_is_not_one_accounts_history_is_refused() {
+    fn a_source_without_a_history_or_an_owner_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let mut dest = Storage::open_in_memory().unwrap();
         let into = account("claude:a:o");
         let mut refusal = |path: &Path| {
-            dest.import_history(path, &into, false)
+            import(&mut dest, path, &into, false)
                 .unwrap_err()
                 .to_string()
         };
@@ -547,7 +581,80 @@ mod tests {
 
         let two = source(dir.path());
         record(&mut Storage::open(&two).unwrap(), "claude:second");
-        assert!(refusal(&two).contains("claude:default, claude:second"));
+        assert!(refusal(&two).contains("whose the history of claude:second is"));
+        assert!(dest.accounts().unwrap().is_empty());
+    }
+
+    /// Several accounts at once, all or none, each under the id it is given.
+    #[test]
+    fn every_account_of_a_source_is_imported_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = source(dir.path());
+        record(&mut Storage::open(&path).unwrap(), "claude:second");
+        let recorded = Storage::accounts_recorded_in(&path).unwrap();
+        assert_eq!(
+            recorded,
+            [account("claude:default"), account("claude:second")]
+        );
+        let targets = [
+            (recorded[0].id.clone(), account("claude:a:o")),
+            (recorded[1].id.clone(), recorded[1].clone()),
+        ];
+        let mut dest = Storage::open_in_memory().unwrap();
+        // The second account's polls are here as someone else's.
+        let into_other = [
+            targets[0].clone(),
+            (recorded[1].id.clone(), account("claude:x")),
+        ];
+        dest.import_history(&path, &into_other, false).unwrap();
+        dest.merge_account(&AccountId::from("claude:a:o"), &account("claude:x"))
+            .unwrap();
+        assert!(dest.import_history(&path, &targets, false).is_err());
+
+        let mut dest = Storage::open_in_memory().unwrap();
+        let done = dest.import_history(&path, &targets, false).unwrap();
+        assert_eq!(done.iter().map(|t| t.added).collect::<Vec<_>>(), [3, 3]);
+        for id in ["claude:a:o", "claude:second"] {
+            let extent = dest.extent(&AccountId::from(id)).unwrap();
+            assert_eq!((extent.polls, extent.snapshots), (3, 2), "{id}");
+            assert_eq!(rollovers(&dest, id), 1, "{id}");
+        }
+        let again = dest.import_history(&path, &targets, false).unwrap();
+        assert!(again.iter().all(|t| t.added == 0));
+    }
+
+    #[test]
+    fn a_history_never_crosses_providers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = source(dir.path());
+        let mut dest = Storage::open_in_memory().unwrap();
+        record(&mut dest, "claude:old");
+        let other = Account {
+            provider: "other".into(),
+            ..account("other:a")
+        };
+        assert!(import(&mut dest, &path, &other, false).is_err());
+        let old = AccountId::from("claude:old");
+        assert!(dest.merge_account(&old, &other).is_err());
+        assert_eq!(dest.extent(&old).unwrap().polls, 3);
+        assert_eq!(dest.accounts().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_merge_that_fails_midway_changes_nothing() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        record(&mut storage, "claude:default");
+        storage
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER stuck BEFORE UPDATE ON window_rollover
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            )
+            .unwrap();
+        let old = AccountId::from("claude:default");
+        assert!(storage.merge_account(&old, &account("claude:a:o")).is_err());
+        assert_eq!(storage.extent(&old).unwrap().polls, 3);
+        assert_eq!(storage.accounts().unwrap(), [account("claude:default")]);
     }
 
     #[test]

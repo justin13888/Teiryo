@@ -20,7 +20,7 @@ use teiryo_providers::claude::login::SignIn;
 use teiryo_providers::claude::store::{AccountStore, Identity};
 use teiryo_providers::claude::{ClaudeAdapter, PROVIDER_ID};
 
-use crate::paths::{instance_lock, Paths};
+use crate::paths::{history_lock, instance_lock, HistoryUse, Paths};
 
 /// `teiryod account --help`.
 pub const HELP: &str = "\
@@ -39,7 +39,8 @@ Commands:
   rm ACCOUNT
           Delete an account's login and stop polling it. Its history stays
   import DIR [--into ACCOUNT] [--label NAME] [--dry-run]
-          Import the teiryo.db in DIR, as the account its identity.json names
+          Import the teiryo.db in DIR: each account in it as itself, and one
+          recorded before accounts had ids as the one identity.json names
   merge FROM INTO
           Move all history of one account to another
 
@@ -226,7 +227,7 @@ async fn run(command: Command) -> anyhow::Result<String> {
     let adapter = ClaudeAdapter::new();
     // Held until the command is done, before the database is opened.
     let _stopped = match command {
-        Command::Import { .. } | Command::Merge { .. } => Some(daemon_stopped(&paths.socket)?),
+        Command::Import { .. } | Command::Merge { .. } => Some(daemon_stopped(&paths)?),
         _ => None,
     };
     let mut storage = Storage::open(&paths.db).context("opening the database")?;
@@ -301,15 +302,35 @@ async fn run(command: Command) -> anyhow::Result<String> {
             label,
             dry_run,
         } => {
-            let into = import_target(&dir, into, label.as_deref(), &known(store, &storage)?)?;
-            let done = import(&mut storage, &dir, &into, dry_run)?;
+            let known = known(store, &storage)?;
+            let copy = Copied::of(&dir)?;
+            let context = || format!("importing {}", dir.join("teiryo.db").display());
+            let recorded = Storage::accounts_recorded_in(&copy.database).with_context(context)?;
+            let targets =
+                import_targets(&dir, &recorded, into.as_deref(), label.as_deref(), &known)?;
+            let done = storage
+                .import_history(&copy.database, &targets, dry_run)
+                .with_context(context)?;
             if let (Some(_), false) = (label, dry_run) {
-                storage.upsert_account(&into)?;
-                if store.contains(&into.id) {
-                    store.set_label(&into.id, &into.label).await?;
+                for (_, into) in &targets {
+                    storage.upsert_account(into)?;
+                    if store.contains(&into.id) {
+                        store.set_label(&into.id, &into.label).await?;
+                    }
                 }
             }
-            Ok(imported(&done, &into, dry_run) + if dry_run { "" } else { START_AGAIN })
+            let mut out: Vec<_> = done
+                .iter()
+                .zip(&targets)
+                .map(|(done, (_, into))| {
+                    let new = !known.iter().any(|a| a.id == into.id);
+                    imported(done, into, new, dry_run)
+                })
+                .collect();
+            if !dry_run {
+                out.push(START_AGAIN.trim_start().to_owned());
+            }
+            Ok(out.join("\n"))
         }
         Command::Merge { from, into } => {
             let known = known(store, &storage)?;
@@ -337,16 +358,24 @@ async fn run(command: Command) -> anyhow::Result<String> {
 const START_AGAIN: &str = "\nteiryod is still stopped: open teiryo, or run \
                            `systemctl --user start teiryod` if it is a service";
 
-/// Take the daemon's instance lock, so that none runs or starts meanwhile.
-fn daemon_stopped(socket: &Path) -> anyhow::Result<std::fs::File> {
-    instance_lock(socket)
+/// Take the locks a daemon holds, so that none runs or starts meanwhile. Two
+/// of them: which instance lock a process looks at depends on its
+/// `XDG_RUNTIME_DIR`, which a shell from `su` does not have, while the one
+/// beside the database is the same for everyone who would open it.
+fn daemon_stopped(paths: &Paths) -> anyhow::Result<[std::fs::File; 2]> {
+    let running = || {
+        anyhow!(
+            "teiryod is running; quit every teiryo, then stop it with \
+             `systemctl --user stop teiryod` or `pkill -x -u $USER teiryod`"
+        )
+    };
+    let instance = instance_lock(&paths.socket)
         .context("taking the daemon's lock")?
-        .ok_or_else(|| {
-            anyhow!(
-                "teiryod is running; quit every teiryo, then stop it with \
-                 `systemctl --user stop teiryod` or `pkill -x -u $USER teiryod`"
-            )
-        })
+        .ok_or_else(running)?;
+    let history = history_lock(&paths.history_lock, HistoryUse::Alone)
+        .context("taking the history's lock")?
+        .ok_or_else(running)?;
+    Ok([instance, history])
 }
 
 /// Every account with a login or a history. A login's label wins: that is the
@@ -384,80 +413,146 @@ struct IdentityFile {
     email_address: Option<String>,
 }
 
-/// The account to import the history in `dir` as.
-fn import_target(
+/// The id every login was recorded under before accounts were told apart.
+const BEFORE_IDS: &str = "claude:default";
+
+/// Whose login `dir`'s `identity.json` names; `None` if there is no such file
+/// or it leaves an id out.
+fn identity_in(dir: &Path) -> anyhow::Result<Option<Identity>> {
+    let path = dir.join("identity.json");
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let file: IdentityFile =
+        serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))?;
+    Ok(file
+        .account_uuid
+        .zip(file.organization_uuid)
+        .and_then(|(account, org)| Identity::new(&account, &org, file.email_address)))
+}
+
+/// The id `--into name` means.
+fn into_id(name: &str, dir: &Path, known: &[Account]) -> anyhow::Result<AccountId> {
+    let id = match resolve(name, known) {
+        Ok(account) => account.id,
+        // An id nobody has yet is how a history without a known owner gets
+        // one, to be merged into the right account later. One that looks like
+        // a real account's must be one: anything else is a typing error.
+        Err(e) => match name.strip_prefix(&format!("{PROVIDER_ID}:")) {
+            Some(rest) if !rest.is_empty() => {
+                let id = AccountId(name.to_owned());
+                if rest.contains(':') && Identity::from_account_id(&id).is_none() {
+                    bail!("'{name}' is not an account id; `teiryod account ls` lists them");
+                }
+                id
+            }
+            _ => return Err(e),
+        },
+    };
+    // An import into the wrong account cannot be taken back.
+    if Identity::from_account_id(&id).is_some() {
+        if let Some(named) = identity_in(dir)?.filter(|named| named.account_id() != id) {
+            bail!(
+                "{} says this is the history of {}{}, not {id}; if it is wrong, delete it \
+                 and try again",
+                dir.join("identity.json").display(),
+                named.account_id(),
+                named
+                    .email
+                    .map_or_else(String::new, |email| format!(" ({email})")),
+            );
+        }
+    }
+    Ok(id)
+}
+
+/// What each account `recorded` in `dir`'s database is imported as.
+///
+/// An account is itself wherever its history goes, except under the one id
+/// that once stood for any login: `identity.json` says whose that was.
+/// `into` overrides that, and names the owner of a history of one account
+/// whatever it was recorded as.
+fn import_targets(
     dir: &Path,
-    into: Option<String>,
+    recorded: &[Account],
+    into: Option<&str>,
     label: Option<&str>,
     known: &[Account],
-) -> anyhow::Result<Account> {
-    let (id, email) = match into {
-        Some(name) => match resolve(&name, known) {
-            Ok(account) => (account.id, None),
-            // An id nobody has yet is how a history without a known owner gets
-            // one, to be merged into the right account later.
-            Err(e) => match name.strip_prefix(&format!("{PROVIDER_ID}:")) {
-                Some(rest) if !rest.is_empty() => (AccountId(name), None),
-                _ => return Err(e),
-            },
-        },
-        None => {
-            let path = dir.join("identity.json");
-            let hint = "; name the account with --into";
-            let bytes = std::fs::read(&path)
-                .with_context(|| format!("reading {}{hint}", path.display()))?;
-            let file: IdentityFile = serde_json::from_slice(&bytes)
-                .with_context(|| format!("parsing {}{hint}", path.display()))?;
-            let identity = file
-                .account_uuid
-                .zip(file.organization_uuid)
-                .and_then(|(account, org)| Identity::new(&account, &org, file.email_address))
-                .ok_or_else(|| {
+) -> anyhow::Result<Vec<(AccountId, Account)>> {
+    let unnamed = |account: &Account| account.id.0 == BEFORE_IDS;
+    let alone = recorded.len() == 1;
+    if into.is_some() && !alone && !recorded.iter().any(unnamed) {
+        bail!("this is the history of several accounts, each with its own id; leave --into out");
+    }
+    if label.is_some() && !alone {
+        bail!(
+            "this is the history of several accounts, so --label fits none; rename them later \
+             with `teiryod account label`"
+        );
+    }
+    let mut targets = Vec::new();
+    for from in recorded {
+        let (id, own_label) = match into {
+            Some(name) if alone || unnamed(from) => (into_id(name, dir, known)?, None),
+            _ if unnamed(from) => {
+                let identity = identity_in(dir)?.ok_or_else(|| {
                     anyhow!(
-                        "{} names no account and organization UUID{hint}",
-                        path.display()
+                        "{} names no account and organization UUID; name the account with --into",
+                        dir.join("identity.json").display()
                     )
                 })?;
-            (identity.account_id(), identity.email)
-        }
-    };
-    let label = label
-        .map(str::to_owned)
-        .or_else(|| known.iter().find(|a| a.id == id).map(|a| a.label.clone()))
-        .or(email)
-        .unwrap_or_else(|| id.0.clone());
-    Ok(Account {
-        id,
-        provider: PROVIDER_ID.to_owned(),
-        label,
-    })
-}
-
-/// Import the `teiryo.db` in `dir`, working on a copy: opening it brings its
-/// schema up to date, and the original may be the only one there is.
-fn import(
-    storage: &mut Storage,
-    dir: &Path,
-    into: &Account,
-    dry_run: bool,
-) -> anyhow::Result<Transfer> {
-    let copies = tempfile::tempdir().context("creating a temporary directory")?;
-    let copy = copies.path().join("teiryo.db");
-    let source = dir.join("teiryo.db");
-    std::fs::copy(&source, &copy).with_context(|| format!("copying {}", source.display()))?;
-    // Recent polls may still be only in the write-ahead log. The third file,
-    // `-shm`, is an index of it that SQLite rebuilds.
-    let wal = dir.join("teiryo.db-wal");
-    if wal.exists() {
-        std::fs::copy(&wal, copies.path().join("teiryo.db-wal"))
-            .with_context(|| format!("copying {}", wal.display()))?;
+                (identity.account_id(), identity.email)
+            }
+            _ => (from.id.clone(), Some(from.label.clone())),
+        };
+        let label = label
+            .map(str::to_owned)
+            .or_else(|| known.iter().find(|a| a.id == id).map(|a| a.label.clone()))
+            .or(own_label)
+            .unwrap_or_else(|| id.0.clone());
+        let account = Account {
+            id,
+            provider: PROVIDER_ID.to_owned(),
+            label,
+        };
+        targets.push((from.id.clone(), account));
     }
-    storage
-        .import_history(&copy, into, dry_run)
-        .with_context(|| format!("importing {}", source.display()))
+    Ok(targets)
 }
 
-fn imported(done: &Transfer, into: &Account, dry_run: bool) -> String {
+/// A copy of a folder's database to work on: opening it brings its schema up
+/// to date, and the original may be the only one there is.
+struct Copied {
+    database: PathBuf,
+    /// Deleted with this.
+    _dir: tempfile::TempDir,
+}
+
+impl Copied {
+    fn of(dir: &Path) -> anyhow::Result<Self> {
+        let copies = tempfile::tempdir().context("creating a temporary directory")?;
+        let copy = |name: &str| {
+            let source = dir.join(name);
+            std::fs::copy(&source, copies.path().join(name))
+                .with_context(|| format!("copying {}", source.display()))
+        };
+        copy("teiryo.db")?;
+        // Recent polls may still be only in the write-ahead log. The third
+        // file, `-shm`, is an index of it that SQLite rebuilds.
+        if dir.join("teiryo.db-wal").exists() {
+            copy("teiryo.db-wal")?;
+        }
+        Ok(Self {
+            database: copies.path().join("teiryo.db"),
+            _dir: copies,
+        })
+    }
+}
+
+/// `new` is whether nothing here had the account before.
+fn imported(done: &Transfer, into: &Account, new: bool, dry_run: bool) -> String {
     let already = done.extent.polls - done.added;
     let verb = match (dry_run, done.added) {
         (_, 0) => "Already had",
@@ -470,6 +565,9 @@ fn imported(done: &Transfer, into: &Account, dry_run: bool) -> String {
         into.label,
         into.id
     );
+    if new {
+        out.push_str(" (new here)");
+    }
     if already > 0 && done.added > 0 {
         let _ = write!(out, "\n  {already} of these polls are here already");
     }
@@ -625,9 +723,14 @@ mod tests {
         let id = format!("claude:{uuid}:{uuid}");
         let known = [account(&id, "home")];
         let label = |label, known: &[Account]| {
-            let target = import_target(dir.path(), None, label, known).unwrap();
+            let old = [account(BEFORE_IDS, "default")];
+            let targets = import_targets(dir.path(), &old, None, label, known).unwrap();
+            let [(from, target)] = &targets[..] else {
+                panic!("one account became {}", targets.len());
+            };
+            assert_eq!(from.0, BEFORE_IDS);
             assert_eq!(target.id.0, id);
-            target.label
+            target.label.clone()
         };
         assert_eq!(label(Some("new"), &known), "new");
         assert_eq!(label(None, &known), "home");
@@ -638,8 +741,9 @@ mod tests {
     fn a_folder_without_an_identity_needs_into() {
         let dir = tempfile::tempdir().unwrap();
         let target = |into: Option<&str>| {
-            import_target(dir.path(), into.map(str::to_owned), None, &[])
-                .map(|a| a.id.0)
+            let old = [account(BEFORE_IDS, "default")];
+            import_targets(dir.path(), &old, into, None, &[])
+                .map(|targets| targets[0].1.id.0.clone())
                 .map_err(|e| format!("{e:#}"))
         };
         assert!(target(None).unwrap_err().contains("--into"));
@@ -650,5 +754,74 @@ mod tests {
         assert_eq!(target(Some("claude:old")).unwrap(), "claude:old");
         assert!(target(Some("claude:")).is_err());
         assert!(target(Some("typo")).is_err());
+    }
+
+    const HOME: &str =
+        "claude:11111111-1111-4111-8111-111111111111:11111111-1111-4111-8111-111111111111";
+    const WORK: &str =
+        "claude:22222222-2222-4222-8222-222222222222:22222222-2222-4222-8222-222222222222";
+
+    fn names_home(dir: &Path) {
+        let uuid = "11111111-1111-4111-8111-111111111111";
+        let json = format!(r#"{{"accountUuid":"{uuid}","organizationUuid":"{uuid}"}}"#);
+        std::fs::write(dir.join("identity.json"), json).unwrap();
+    }
+
+    /// A mix-up of accounts cannot be undone, so `--into` does not overrule
+    /// what the folder says of itself, nor take a mistyped id for a new one.
+    #[test]
+    fn into_neither_contradicts_the_identity_nor_accepts_a_mistyped_id() {
+        let dir = tempfile::tempdir().unwrap();
+        names_home(dir.path());
+        let old = [account(BEFORE_IDS, "default")];
+        let known = [account(WORK, "work")];
+        let target = |into: &str| {
+            import_targets(dir.path(), &old, Some(into), None, &known)
+                .map(|targets| targets[0].1.id.0.clone())
+                .map_err(|e| format!("{e:#}"))
+        };
+        assert!(target("work").unwrap_err().contains(HOME));
+        assert_eq!(target(HOME).unwrap(), HOME);
+        assert_eq!(target("claude:unsure").unwrap(), "claude:unsure");
+        assert!(target(&HOME[..HOME.len() - 1]).is_err());
+        std::fs::remove_file(dir.path().join("identity.json")).unwrap();
+        assert_eq!(target("work").unwrap(), WORK);
+    }
+
+    #[test]
+    fn accounts_with_ids_are_imported_as_themselves() {
+        let dir = tempfile::tempdir().unwrap();
+        let targets = |recorded: &[Account], into, label| {
+            import_targets(dir.path(), recorded, into, label, &[])
+                .map(|t| {
+                    t.into_iter()
+                        .map(|(_, a)| (a.id.0, a.label))
+                        .collect::<Vec<_>>()
+                })
+                .map_err(|e| format!("{e:#}"))
+        };
+        let pair = |id: &str, label: &str| (id.to_owned(), label.to_owned());
+        let (home, work) = (account(HOME, "home"), account(WORK, "work"));
+        let both = [home.clone(), work.clone()];
+        assert_eq!(
+            targets(&both, None, None).unwrap(),
+            [pair(HOME, "home"), pair(WORK, "work")]
+        );
+        assert!(targets(&both, Some("claude:x"), None).is_err());
+        assert!(targets(&both, None, Some("x")).is_err());
+        assert_eq!(
+            targets(std::slice::from_ref(&work), None, None).unwrap(),
+            [pair(WORK, "work")]
+        );
+
+        // With one from before ids among them, that one's owner is needed.
+        let mixed = [account(BEFORE_IDS, "default"), work];
+        assert!(targets(&mixed, None, None).unwrap_err().contains("--into"));
+        assert_eq!(
+            targets(&mixed, Some("claude:x"), None).unwrap(),
+            [pair("claude:x", "claude:x"), pair(WORK, "work")]
+        );
+        names_home(dir.path());
+        assert_eq!(targets(&mixed, None, None).unwrap()[0].0, HOME);
     }
 }

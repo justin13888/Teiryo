@@ -406,6 +406,136 @@ fn a_removed_account_keeps_its_name_and_can_then_be_merged() {
     assert!(!scratch.ok(&["ls"]).contains("claude:old"));
 }
 
+/// Which instance lock a process looks at depends on its runtime directory,
+/// which a shell from `su` does not have. The history's own lock is the same.
+#[test]
+fn a_daemon_is_noticed_from_a_shell_with_another_runtime_directory() {
+    let scratch = Scratch::new();
+    let dir = scratch.path("backup");
+    drop(backup(&dir, HOME_UUID, 1));
+    std::fs::create_dir(scratch.path("elsewhere")).unwrap();
+    let import = || {
+        scratch
+            .command()
+            .env("XDG_RUNTIME_DIR", scratch.path("elsewhere"))
+            .args(["account", "import"])
+            .arg(&dir)
+            .output()
+            .unwrap()
+    };
+    let daemon = scratch.start_daemon();
+    // Taken just after the socket appears.
+    wait_for("the refusal", || {
+        let out = import();
+        !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("teiryod is running")
+    });
+    drop(daemon);
+    assert!(import().status.success());
+}
+
+/// A server that has granted a renewal has ended the old login, so a daemon
+/// told to stop meanwhile stores the new one first.
+#[test]
+fn stopping_during_a_renewal_keeps_the_login() {
+    let scratch = Scratch::new();
+    let store = scratch.data().join("accounts/claude");
+    std::fs::create_dir_all(&store).unwrap();
+    let login = store.join(format!("{HOME_UUID}_{HOME_UUID}.json"));
+    std::fs::write(
+        &login,
+        r#"{"claudeAiOauth":{"accessToken":"old","refreshToken":"spent","expiresAt":1}}"#,
+    )
+    .unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/token", listener.local_addr().unwrap());
+    let (asked, was_asked) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        let _ = sock.read(&mut [0u8; 4096]);
+        asked.send(()).unwrap();
+        std::thread::sleep(Duration::from_secs(1));
+        let body = r#"{"access_token":"new","refresh_token":"rotated","expires_in":3600}"#;
+        let _ = write!(
+            sock,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+    });
+    let mut daemon = Daemon(
+        scratch
+            .command()
+            .env("TEIRYO_CLAUDE_TOKEN_URL", url)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    was_asked.recv_timeout(Duration::from_secs(20)).unwrap();
+    let pid = daemon.0.id().to_string();
+    let killed = Command::new("kill").args(["-TERM", &pid]).status().unwrap();
+    assert!(killed.success());
+    wait_for("the daemon's end", || {
+        daemon.0.try_wait().unwrap().is_some()
+    });
+    assert!(daemon.0.wait().unwrap().success());
+    let stored = std::fs::read_to_string(&login).unwrap();
+    assert!(stored.contains("rotated"), "{stored}");
+}
+
+/// A copy of teiryo's own data directory is a backup too, accounts and all.
+#[test]
+fn a_database_of_several_accounts_is_restored_as_it_was() {
+    let scratch = Scratch::new();
+    for (uuid, name) in [(HOME_UUID, "home"), (WORK_UUID, "work")] {
+        let dir = scratch.path(name);
+        drop(backup(&dir, uuid, 2));
+        let out = scratch.ok(&["import", dir.to_str().unwrap(), "--label", name]);
+        assert!(out.contains("(new here)"), "{out}");
+    }
+    let before = scratch.ok(&["ls"]);
+    let copy = scratch.path("copy");
+    std::fs::rename(scratch.data(), &copy).unwrap();
+    assert!(scratch.ok(&["ls"]).contains("No accounts yet"));
+    let copy = copy.to_str().unwrap();
+    let out = scratch.ok(&["import", copy]);
+    assert_eq!(out.matches("Imported 2 polls").count(), 2, "{out}");
+    assert_eq!(scratch.ok(&["ls"]), before);
+    let out = scratch.ok(&["import", copy]);
+    assert_eq!(out.matches("Already had 2 polls").count(), 2, "{out}");
+    assert!(!out.contains("new here"), "{out}");
+}
+
+/// What the user's shell sets for Claude Code must not decide which login a
+/// sign-in makes, or where it is put.
+#[test]
+fn a_sign_in_does_not_pass_on_variables_that_hide_it() {
+    let scratch = Scratch::new();
+    scratch.browser_is(HOME_UUID);
+    let env = scratch.path("env");
+    let script = std::fs::read_to_string(scratch.path("bin/claude")).unwrap();
+    let recording = script.replacen('\n', &format!("\nenv > '{}'\n", env.display()), 1);
+    let status = Command::new("/bin/sh")
+        .args(["-c", "printf '%s' \"$1\" > \"$2\"", "_"])
+        .arg(recording)
+        .arg(scratch.path("bin/claude"))
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let out = scratch
+        .command()
+        .env("ANTHROPIC_API_KEY", "hidden")
+        .env("CLAUDE_CODE_OAUTH_TOKEN", "hidden")
+        .env("CLAUDE_SECURESTORAGE_CONFIG_DIR", "hidden")
+        .env("KEPT", "kept")
+        .args(["account", "add"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let env = std::fs::read_to_string(env).unwrap();
+    assert!(env.contains("KEPT=kept"), "{env}");
+    assert!(!env.contains("hidden"), "{env}");
+}
+
 #[test]
 fn a_usage_error_exits_with_2_and_help_with_0() {
     let scratch = Scratch::new();
