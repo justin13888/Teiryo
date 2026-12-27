@@ -20,7 +20,7 @@ use crate::domain::{
 };
 use crate::rollover::{RolloverKind, WindowRollover};
 
-pub use transfer::{HistoryExtent, Transfer};
+pub use transfer::{HistoryExtent, HistoryRange, LikelySwitch, SwitchReading, Transfer};
 
 /// Hard ceiling on the points [`Storage::history`] returns *per window*,
 /// applied even when the caller asks for no downsampling. Nothing prunes the

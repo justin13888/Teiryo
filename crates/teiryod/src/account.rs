@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{anyhow, bail, Context};
 use chrono::{DateTime, Local, Utc};
 use serde::Deserialize;
-use teiryo_core::{Account, AccountId, HistoryExtent, Storage, Transfer};
+use teiryo_core::{Account, AccountId, HistoryExtent, HistoryRange, Storage, Transfer};
 use teiryo_providers::claude::login::SignIn;
 use teiryo_providers::claude::store::{AccountStore, Identity};
 use teiryo_providers::claude::{ClaudeAdapter, PROVIDER_ID};
@@ -309,7 +309,7 @@ async fn run(command: Command) -> anyhow::Result<String> {
             let targets =
                 import_targets(&dir, &recorded, into.as_deref(), label.as_deref(), &known)?;
             let done = storage
-                .import_history(&copy.database, &targets, dry_run)
+                .import_history(&copy.database, &targets, &HistoryRange::default(), dry_run)
                 .with_context(context)?;
             if let (Some(_), false) = (label, dry_run) {
                 for (_, into) in &targets {
