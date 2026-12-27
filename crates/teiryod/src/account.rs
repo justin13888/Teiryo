@@ -5,16 +5,18 @@
 //! files the daemon looks at again every so often, so adding, renaming and
 //! removing work while it runs. Moving history rewrites what a running daemon
 //! holds in memory, so that needs it stopped, and keeps it stopped by holding
-//! its instance lock.
+//! its instance lock. Exporting it only reads, so it does not.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt::Write as _;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context};
 use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, SecondsFormat, TimeZone, Utc};
-use serde::Deserialize;
+use directories::BaseDirs;
+use serde::{Deserialize, Serialize};
 use teiryo_core::{
     Account, AccountId, HistoryExtent, HistoryRange, LikelySwitch, Storage, Transfer, WindowId,
 };
@@ -40,6 +42,10 @@ Commands:
           Rename an account
   rm ACCOUNT
           Delete an account's login and stop polling it. Its history stays
+  export DIR
+          Write the history of every account to DIR, for `import`, and no
+          login. For a history recorded before accounts had ids, identity.json
+          names the account Claude Code is signed in to now
   import DIR [--from TIME] [--until TIME] [--into ACCOUNT] [--label NAME]
          [--dry-run]
           Import the teiryo.db in DIR: each account in it as itself, and one
@@ -51,7 +57,8 @@ Commands:
 
 ACCOUNT is an id or a label that `ls` shows. TIME is 2026-01-31,
 2026-01-31T14:30 or 2026-01-31T14:30:00, in local time, or with an offset as
-in 2026-01-31T14:30:00Z. `import` and `merge` need teiryod stopped.";
+in 2026-01-31T14:30:00Z. `import` and `merge` need teiryod stopped,
+`export` does not.";
 
 /// One parsed `teiryod account` command line.
 #[derive(Debug, PartialEq, Eq)]
@@ -69,6 +76,9 @@ enum Command {
     },
     Remove {
         account: String,
+    },
+    Export {
+        dir: PathBuf,
     },
     Import {
         dir: PathBuf,
@@ -167,6 +177,14 @@ fn instant(text: &str) -> Result<DateTime<Utc>, String> {
         })
 }
 
+/// `DIR` alone. A path, so taken as given rather than as text.
+fn directory(mut given: Vec<OsString>) -> Result<PathBuf, String> {
+    match (given.pop(), given.is_empty()) {
+        (Some(dir), true) if !dir.is_empty() => Ok(dir.into()),
+        _ => Err("this command takes DIR".into()),
+    }
+}
+
 fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String> {
     let mut args = args.into_iter().peekable();
     let Some(command) = args.next() else {
@@ -199,16 +217,16 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String> {
             let [account] = operands(split(rest, &[], &[])?.operands, "ACCOUNT")?;
             Ok(Command::Remove { account })
         }
+        Some("export") => Ok(Command::Export {
+            dir: directory(split(rest, &[], &[])?.operands)?,
+        }),
         Some("import") => {
             let mut s = split(
                 rest,
                 &["--from", "--until", "--into", "--label"],
                 &["--dry-run"],
             )?;
-            // A path, so taken as given rather than as text.
-            let (Some(dir), true) = (s.operands.pop(), s.operands.is_empty()) else {
-                return Err("this command takes DIR".into());
-            };
+            let dir = directory(s.operands)?;
             let mut time = |name| s.options.remove(name).map(|t| instant(&t)).transpose();
             let range = HistoryRange {
                 from: time("--from")?,
@@ -219,7 +237,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String> {
                 return Err("'--from' must be before '--until'".into());
             }
             Ok(Command::Import {
-                dir: dir.into(),
+                dir,
                 range,
                 into: s.options.remove("--into"),
                 label: s.options.remove("--label"),
@@ -268,6 +286,11 @@ async fn run(command: Command) -> anyhow::Result<String> {
     if command == Command::Help {
         return Ok(HELP.to_owned());
     }
+    if let Command::Export { dir } = &command {
+        // Before the rest creates or updates a database.
+        let paths = Paths::locate().context("resolving XDG paths")?;
+        return export(&paths.db, dir);
+    }
     let paths = Paths::resolve().context("resolving XDG paths")?;
     let adapter = ClaudeAdapter::new();
     // Held until the command is done, before the database is opened.
@@ -278,7 +301,7 @@ async fn run(command: Command) -> anyhow::Result<String> {
     let mut storage = Storage::open(&paths.db).context("opening the database")?;
     let store = adapter.store();
     match command {
-        Command::Help => unreachable!("answered above"),
+        Command::Help | Command::Export { .. } => unreachable!("answered above"),
         Command::Add {
             label,
             email,
@@ -470,12 +493,30 @@ fn resolve(name: &str, known: &[Account]) -> anyhow::Result<Account> {
 
 /// `identity.json`: whose history a folder holds. The field names are those of
 /// `oauthAccount` in Claude Code's own `~/.claude.json`, where it comes from.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct IdentityFile {
     account_uuid: Option<String>,
     organization_uuid: Option<String>,
     email_address: Option<String>,
+}
+
+impl IdentityFile {
+    /// `None` if an id is missing or is not one.
+    fn identity(&self) -> Option<Identity> {
+        let (account, org) = (
+            self.account_uuid.as_ref()?,
+            self.organization_uuid.as_ref()?,
+        );
+        Identity::new(account, org, self.email_address.clone())
+    }
+}
+
+/// The part of `~/.claude.json` that says who is signed in. No login is in it.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClaudeJson {
+    oauth_account: Option<IdentityFile>,
 }
 
 /// The id every login was recorded under before accounts were told apart.
@@ -494,12 +535,102 @@ fn identity_in(dir: &Path) -> anyhow::Result<Option<Identity>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
+    if bytes.trim_ascii().is_empty() {
+        bail!(
+            "{} is empty, so the export step that writes it failed; export again, or delete it \
+             and name the account with --into",
+            path.display()
+        );
+    }
     let file: IdentityFile =
         serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))?;
-    Ok(file
-        .account_uuid
-        .zip(file.organization_uuid)
-        .and_then(|(account, org)| Identity::new(&account, &org, file.email_address)))
+    Ok(file.identity())
+}
+
+/// The account Claude Code is signed in to, by its `~/.claude.json`.
+fn claude_code_account() -> anyhow::Result<(IdentityFile, Identity)> {
+    let home = BaseDirs::new().context("cannot resolve the home directory")?;
+    let path = home.home_dir().join(".claude.json");
+    let bytes = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+    let file: ClaudeJson =
+        serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))?;
+    file.oauth_account
+        .and_then(|account| account.identity().map(|identity| (account, identity)))
+        .with_context(|| format!("{} names no account", path.display()))
+}
+
+/// Write the history in `database` to `dir` as `import` takes it.
+fn export(database: &Path, dir: &Path) -> anyhow::Result<String> {
+    // Never over an earlier export, which may be the only one, nor beside its
+    // write-ahead log, which SQLite would take for this one's.
+    for name in [
+        "teiryo.db",
+        "teiryo.db-wal",
+        "teiryo.db-shm",
+        "teiryo.db-journal",
+        "identity.json",
+    ] {
+        let path = dir.join(name);
+        if path.symlink_metadata().is_ok() {
+            bail!("{} exists already; export to a new folder", path.display());
+        }
+    }
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .with_context(|| format!("creating {}", dir.display()))?;
+    // Only a finished export gets the names an import looks for.
+    let unfinished =
+        tempfile::tempdir_in(dir).with_context(|| format!("writing to {}", dir.display()))?;
+    let copy = unfinished.path().join("teiryo.db");
+    let exported = Storage::export(database, &copy)
+        .with_context(|| format!("exporting {}", database.display()))?;
+    let mut out = String::from("Exported");
+    for (account, extent) in &exported {
+        let _ = write!(
+            out,
+            "\n  {} of {}\n    {}",
+            describe(extent),
+            account.label,
+            account.id
+        );
+    }
+    if exported
+        .iter()
+        .any(|(account, _)| account.id.0 == BEFORE_IDS)
+    {
+        match claude_code_account() {
+            Ok((file, identity)) => {
+                std::fs::write(dir.join("identity.json"), serde_json::to_vec(&file)?)
+                    .context("writing identity.json")?;
+                let _ = write!(
+                    out,
+                    "\nidentity.json says that {BEFORE_IDS} is {}{}, the account Claude Code is \
+                     signed in to now. If it was another, delete that file and import with --into",
+                    identity.account_id(),
+                    identity
+                        .email
+                        .map_or_else(String::new, |email| format!(" ({email})")),
+                );
+            }
+            Err(e) => {
+                let _ = write!(
+                    out,
+                    "\nWhose {BEFORE_IDS} is could not be found out, so importing it needs \
+                     --into: {e:#}"
+                );
+            }
+        }
+    }
+    std::fs::rename(&copy, dir.join("teiryo.db")).context("naming the finished export")?;
+    let _ = write!(
+        out,
+        "\nImport it with `teiryod account import {}`. Polls from now on are not in it: for \
+         those, export again to a new folder",
+        dir.display()
+    );
+    Ok(out)
 }
 
 /// The id `--into name` means for `range` of the history in `dir`.
@@ -836,6 +967,10 @@ mod tests {
                 into: "b".into(),
             })
         );
+        assert_eq!(
+            parsed("export /x"),
+            Ok(Command::Export { dir: "/x".into() })
+        );
         for line in ["--help", "-h", "import --help", "rm x -h"] {
             assert_eq!(parsed(line), Ok(Command::Help), "{line}");
         }
@@ -857,6 +992,9 @@ mod tests {
             "rm --all",
             "label a",
             "merge a",
+            "export",
+            "export a b",
+            "export a --into b",
             "import",
             "import a b",
             "import a --dry-run=no",
@@ -938,6 +1076,20 @@ mod tests {
         assert_eq!(target(Some("claude:old")).unwrap(), "claude:old");
         assert!(target(Some("claude:")).is_err());
         assert!(target(Some("typo")).is_err());
+    }
+
+    /// What a failed `… > identity.json` leaves.
+    #[test]
+    fn an_empty_identity_is_named_as_a_failed_export() {
+        let dir = tempfile::tempdir().unwrap();
+        for empty in ["", "\n"] {
+            std::fs::write(dir.path().join("identity.json"), empty).unwrap();
+            let err = identity_in(dir.path()).unwrap_err().to_string();
+            assert!(err.contains("identity.json is empty"), "{err}");
+        }
+        std::fs::write(dir.path().join("identity.json"), "{").unwrap();
+        let err = identity_in(dir.path()).unwrap_err().to_string();
+        assert!(err.contains("parsing"), "{err}");
     }
 
     const HOME: &str =

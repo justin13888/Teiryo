@@ -528,6 +528,85 @@ fn a_database_of_several_accounts_is_restored_as_it_was() {
     assert!(!out.contains("new here"), "{out}");
 }
 
+/// What `teiryod account export` is for: a history from before accounts had
+/// ids, taken from under the daemon that is recording it.
+#[test]
+fn a_history_is_exported_beside_a_running_daemon_and_imported_elsewhere() {
+    let theirs = Scratch::new();
+    // Open, so that the polls stay in the write-ahead log.
+    let _open = backup(&theirs.data(), HOME_UUID, 3);
+    std::fs::remove_file(theirs.data().join("identity.json")).unwrap();
+    let claude_json = format!(
+        r#"{{"oauthAccount":{{"accountUuid":"{HOME_UUID}","organizationUuid":"{HOME_UUID}",
+            "emailAddress":"1@example.com","displayName":"private"}},"other":"private"}}"#
+    );
+    std::fs::write(theirs.path("home/.claude.json"), claude_json).unwrap();
+    let _daemon = theirs.start_daemon();
+
+    let dir = theirs.path("new/export");
+    let arg = dir.to_str().unwrap();
+    let out = theirs.ok(&["export", arg]);
+    assert!(out.contains("3 polls (3 readings)"), "{out}");
+    assert!(out.contains(&id_of(HOME_UUID)), "{out}");
+    let mode = dir.metadata().unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|f| f.unwrap().file_name().into_string().unwrap())
+        .collect();
+    files.sort();
+    assert_eq!(files, ["identity.json", "teiryo.db"]);
+    let identity = std::fs::read_to_string(dir.join("identity.json")).unwrap();
+    assert!(!identity.contains("private"), "{identity}");
+
+    let ours = Scratch::new();
+    let out = ours.ok(&["import", arg]);
+    assert!(out.starts_with("Imported 3 polls (3 readings)"), "{out}");
+    assert!(out.contains("as 1@example.com"), "{out}");
+    assert!(out.contains(&id_of(HOME_UUID)), "{out}");
+
+    // Neither an earlier export nor teiryo's own data is written over.
+    let err = theirs.refused(&["export", arg]);
+    assert!(err.contains("exists already"), "{err}");
+    let data = theirs.data();
+    let err = theirs.refused(&["export", data.to_str().unwrap()]);
+    assert!(err.contains("exists already"), "{err}");
+}
+
+#[test]
+fn an_export_without_an_identity_is_imported_with_into() {
+    let scratch = Scratch::new();
+    let dir = scratch.path("export");
+    let arg = dir.to_str().unwrap();
+    let err = scratch.refused(&["export", arg]);
+    assert!(err.contains("no database"), "{err}");
+    assert!(!scratch.data().exists(), "an export created a database");
+
+    drop(backup(&scratch.data(), HOME_UUID, 2));
+    std::fs::remove_file(scratch.data().join("identity.json")).unwrap();
+    // As after logging out.
+    std::fs::write(scratch.path("home/.claude.json"), "{}").unwrap();
+    let out = scratch.ok(&["export", arg]);
+    assert!(
+        out.contains("--into") && out.contains("names no account"),
+        "{out}"
+    );
+    assert!(!dir.join("identity.json").exists());
+
+    let ours = Scratch::new();
+    assert!(ours.refused(&["import", arg]).contains("--into"));
+    let out = ours.ok(&["import", arg, "--into", "claude:old"]);
+    assert!(out.starts_with("Imported 2 polls"), "{out}");
+
+    // Under ids of their own, accounts need no identity.
+    let dir = ours.path("export");
+    let out = ours.ok(&["export", dir.to_str().unwrap()]);
+    assert!(
+        out.contains("claude:old") && !out.contains("--into"),
+        "{out}"
+    );
+}
+
 /// Claude Code was switched to another account and back: the switches are
 /// pointed out, and the times given split the history as they are.
 #[test]
