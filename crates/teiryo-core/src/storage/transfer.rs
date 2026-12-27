@@ -10,8 +10,9 @@ use std::path::Path;
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 
-use super::{millis_to_ts, Storage, StorageError};
-use crate::domain::{Account, AccountId};
+use super::{millis_to_ts, ts_to_millis, Storage, StorageError};
+use crate::domain::{Account, AccountId, WindowId};
+use crate::rollover::RESET_TOLERANCE;
 
 /// How much history one account has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,35 +32,128 @@ pub struct HistoryExtent {
 pub struct Transfer {
     /// The account the history was recorded under.
     pub from: AccountId,
-    /// The source history, all of which the destination now holds.
+    /// The source history asked for, all of which the destination now holds.
     pub extent: HistoryExtent,
     /// Polls the destination did not hold before.
     pub added: u64,
+    /// Rollovers left behind because the poll they were seen against is
+    /// outside the range asked for.
+    pub omitted_rollovers: u64,
+}
+
+/// The part of a history to import: polls completed at or after `from` and
+/// before `until`. Parts that share a boundary share no poll. The default is
+/// all of it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HistoryRange {
+    /// The first instant included; `None` for the history's beginning.
+    pub from: Option<DateTime<Utc>>,
+    /// The first instant excluded; `None` for no end.
+    pub until: Option<DateTime<Utc>>,
+}
+
+impl HistoryRange {
+    /// Whether this is the whole of any history.
+    pub fn is_all(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Both ends as the `ts` column has them.
+    fn millis(&self) -> (Option<i64>, Option<i64>) {
+        (self.from.map(ts_to_millis), self.until.map(ts_to_millis))
+    }
+}
+
+/// A point where a history probably goes from one account to another: a
+/// window's reset moved to another weekday or hour before it was due.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LikelySwitch {
+    /// The last reading before it that has a reset.
+    pub before: SwitchReading,
+    /// The first reading after it that has a reset. The next account's part
+    /// of the history begins at its `ts` at the latest.
+    pub after: SwitchReading,
+    /// When the next account's part begins at the earliest: the first
+    /// successful poll after `before`.
+    pub earliest: DateTime<Utc>,
+    /// Successful polls from `earliest` until `after`. They show no reset, so
+    /// they may be either account's.
+    pub unclear: u64,
+}
+
+/// One side of a [`LikelySwitch`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SwitchReading {
+    /// When the poll completed.
+    pub ts: DateTime<Utc>,
+    /// Usage, in the window's unit.
+    pub used: f64,
+    /// When the window was to reset.
+    pub reset_at: DateTime<Utc>,
+}
+
+impl LikelySwitch {
+    /// Whether two consecutive readings of a weekly window look like two
+    /// accounts'. A reset that was due says nothing, and one that moved by
+    /// whole weeks kept its schedule.
+    fn between(before: SwitchReading, after: SwitchReading) -> Option<Self> {
+        let week = chrono::Duration::weeks(1).num_milliseconds();
+        let tolerance = RESET_TOLERANCE.num_milliseconds();
+        let moved = (after.reset_at - before.reset_at)
+            .num_milliseconds()
+            .rem_euclid(week);
+        let rescheduled = moved > tolerance && moved < week - tolerance;
+        let was_due = before.reset_at <= after.ts + RESET_TOLERANCE;
+        (rescheduled && !was_due).then_some(Self {
+            before,
+            after,
+            earliest: after.ts,
+            unclear: 0,
+        })
+    }
 }
 
 fn count(n: i64) -> u64 {
     u64::try_from(n).unwrap_or(0)
 }
 
-/// The extent of `account` in the attached database `schema`.
+/// Selects the polls `e` of account `?2` between `?3` and `?4`, either of which
+/// may be NULL. Every statement of an import goes by this one condition, so
+/// what is copied and what is checked cannot differ.
+const SELECTED: &str = "e.account_id = ?2
+     AND (?3 IS NULL OR e.ts >= ?3) AND (?4 IS NULL OR e.ts < ?4)";
+
+/// Whether the rollover `r` of the poll `e` was seen against a poll that is
+/// itself selected. Rows from before `prev_observed_at` existed do not say
+/// which poll that was; it is always the last successful one before.
+const COMPARED_WITHIN: &str = "(?3 IS NULL OR COALESCE(r.prev_observed_at,
+       (SELECT MAX(p.ts) FROM source.poll_event p
+        WHERE p.account_id = e.account_id AND p.error IS NULL AND p.id < e.id),
+       ?3 - 1) >= ?3)";
+
+/// The extent of `account` in the attached database `schema`, within `range`.
 fn extent_in(
     conn: &Connection,
     schema: &'static str,
     account: &AccountId,
+    range: &HistoryRange,
 ) -> Result<HistoryExtent, StorageError> {
+    let (from, until) = range.millis();
+    // `?1` is the destination's id in an import's statements, unused here.
+    let selected = params![None::<String>, account.0, from, until];
     let (polls, first, last): (i64, Option<i64>, Option<i64>) = conn.query_row(
         &format!(
-            "SELECT COUNT(*), MIN(ts), MAX(ts) FROM {schema}.poll_event WHERE account_id = ?1"
+            "SELECT COUNT(*), MIN(e.ts), MAX(e.ts) FROM {schema}.poll_event e WHERE {SELECTED}"
         ),
-        params![account.0],
+        selected,
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
     let snapshots: i64 = conn.query_row(
         &format!(
             "SELECT COUNT(*) FROM {schema}.quota_snapshot s
-             JOIN {schema}.poll_event e ON e.id = s.poll_id WHERE e.account_id = ?1"
+             JOIN {schema}.poll_event e ON e.id = s.poll_id WHERE {SELECTED}"
         ),
-        params![account.0],
+        selected,
         |row| row.get(0),
     )?;
     Ok(HistoryExtent {
@@ -73,7 +167,60 @@ fn extent_in(
 impl Storage {
     /// How much history `account` has.
     pub fn extent(&self, account: &AccountId) -> Result<HistoryExtent, StorageError> {
-        extent_in(&self.conn, "main", account)
+        extent_in(&self.conn, "main", account, &HistoryRange::default())
+    }
+
+    /// Where the history of `account` in the database at `source` probably
+    /// changes accounts within `range`, judging by its weekly window `window`.
+    /// Accounts that reset at the same time look like one, so finding nothing
+    /// proves nothing, and a provider that reschedules an account looks like
+    /// a switch.
+    ///
+    /// `source` is opened for writing: **pass a copy**, never the only one.
+    pub fn likely_switches(
+        source: &Path,
+        account: &AccountId,
+        window: &WindowId,
+        range: &HistoryRange,
+    ) -> Result<Vec<LikelySwitch>, StorageError> {
+        let storage = Storage::open(source)?;
+        let (from, until) = range.millis();
+        // Every successful poll, also one without the window.
+        let mut stmt = storage.conn.prepare(&format!(
+            "SELECT e.ts, s.used, s.reset_at FROM poll_event e
+             LEFT JOIN quota_snapshot s ON s.poll_id = e.id AND s.window_id = ?1
+             WHERE e.error IS NULL AND {SELECTED}
+             ORDER BY e.id"
+        ))?;
+        let mut rows = stmt.query(params![window.0, account.0, from, until])?;
+        let mut switches = Vec::new();
+        let mut before: Option<SwitchReading> = None;
+        // Polls without a reset have nothing to compare, as an account that
+        // is not in use may publish none. The first since `before`, and how
+        // many there are: a switch may have been at any of them.
+        let mut unclear: Option<(DateTime<Utc>, u64)> = None;
+        while let Some(row) = rows.next()? {
+            let ts = millis_to_ts(row.get(0)?);
+            let Some(reset_at) = row.get::<_, Option<i64>>(2)? else {
+                unclear = Some(unclear.map_or((ts, 1), |(first, n)| (first, n + 1)));
+                continue;
+            };
+            let after = SwitchReading {
+                ts,
+                used: row.get(1)?,
+                reset_at: millis_to_ts(reset_at),
+            };
+            let switch = before.and_then(|before| LikelySwitch::between(before, after));
+            if let Some(mut switch) = switch {
+                if let Some((first, n)) = unclear {
+                    (switch.earliest, switch.unclear) = (first, n);
+                }
+                switches.push(switch);
+            }
+            before = Some(after);
+            unclear = None;
+        }
+        Ok(switches)
     }
 
     /// Add the account row if there is none, leaving an existing one alone.
@@ -132,6 +279,11 @@ impl Storage {
     /// provider, that its history becomes. With `dry_run`, everything is
     /// checked and nothing is kept.
     ///
+    /// Of each history only `range` is taken, without the rollovers seen
+    /// against a poll outside it: where two accounts' histories meet, those
+    /// are the difference between the accounts. A range without any poll is
+    /// refused; an account without one in it is returned with no polls.
+    ///
     /// `source` is opened for writing, to bring an older schema up to date:
     /// **pass a copy**, never the only one.
     ///
@@ -142,6 +294,7 @@ impl Storage {
         &mut self,
         source: &Path,
         targets: &[(AccountId, Account)],
+        range: &HistoryRange,
         dry_run: bool,
     ) -> Result<Vec<Transfer>, StorageError> {
         let recorded = Self::accounts_recorded_in(source)?;
@@ -167,7 +320,7 @@ impl Storage {
             .ok_or_else(|| StorageError::Transfer("the database path is not UTF-8".into()))?;
         self.conn
             .execute("ATTACH DATABASE ?1 AS source", params![path])?;
-        let result = self.copy_attached(targets, dry_run);
+        let result = self.copy_attached(targets, range, dry_run);
         // The transaction inside is over either way, so this only fails when
         // the connection itself has: report the import's own error first.
         let detached = self.conn.execute("DETACH DATABASE source", []);
@@ -179,13 +332,19 @@ impl Storage {
     fn copy_attached(
         &mut self,
         targets: &[(AccountId, Account)],
+        range: &HistoryRange,
         dry_run: bool,
     ) -> Result<Vec<Transfer>, StorageError> {
         let tx = self.conn.transaction()?;
         let transfers = targets
             .iter()
-            .map(|(from, into)| Self::copy_account(&tx, from, into))
+            .map(|(from, into)| Self::copy_account(&tx, from, into, range))
             .collect::<Result<Vec<_>, _>>()?;
+        if transfers.iter().all(|t| t.extent.polls == 0) {
+            return Err(StorageError::Transfer(
+                "the history has no polls in that time range".into(),
+            ));
+        }
         if dry_run {
             tx.rollback()?;
         } else {
@@ -199,12 +358,27 @@ impl Storage {
         tx: &Connection,
         from: &AccountId,
         into: &Account,
+        range: &HistoryRange,
     ) -> Result<Transfer, StorageError> {
+        let source = extent_in(tx, "source", from, range)?;
+        if source.polls == 0 {
+            // Not even an account row, for one that has nothing here.
+            return Ok(Transfer {
+                from: from.clone(),
+                extent: source,
+                added: 0,
+                omitted_rollovers: 0,
+            });
+        }
+        let (since, until) = range.millis();
+        let selected = params![into.id.0, from.0, since, until];
         let foreign: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM source.poll_event s
-             JOIN main.poll_event m ON m.id = s.id
-             WHERE s.account_id = ?2 AND m.account_id <> ?1",
-            params![into.id.0, from.0],
+            &format!(
+                "SELECT COUNT(*) FROM source.poll_event e
+                 JOIN main.poll_event m ON m.id = e.id
+                 WHERE {SELECTED} AND m.account_id <> ?1"
+            ),
+            selected,
             |row| row.get(0),
         )?;
         if foreign > 0 {
@@ -212,53 +386,73 @@ impl Storage {
                 "{foreign} of these polls are already recorded under another account"
             )));
         }
-        let source = extent_in(tx, "source", from)?;
         Self::ensure_account(tx, into)?;
         let added = tx.execute(
-            "INSERT INTO main.poll_event
-                 (id, ts, provider, account_id, trigger, outcome, latency_ms, error)
-             SELECT id, ts, provider, ?1, trigger, outcome, latency_ms, error
-             FROM source.poll_event WHERE account_id = ?2
-             ON CONFLICT(id) DO NOTHING",
-            params![into.id.0, from.0],
+            &format!(
+                "INSERT INTO main.poll_event
+                     (id, ts, provider, account_id, trigger, outcome, latency_ms, error)
+                 SELECT e.id, e.ts, e.provider, ?1, e.trigger, e.outcome, e.latency_ms, e.error
+                 FROM source.poll_event e WHERE {SELECTED}
+                 ON CONFLICT(id) DO NOTHING"
+            ),
+            selected,
         )?;
         tx.execute(
-            "INSERT INTO main.quota_snapshot
-                 (poll_id, window_id, label, unit, used, limit_val, reset_at)
-             SELECT s.poll_id, s.window_id, s.label, s.unit, s.used, s.limit_val, s.reset_at
-             FROM source.quota_snapshot s
-             JOIN source.poll_event e ON e.id = s.poll_id WHERE e.account_id = ?1
-             ON CONFLICT(poll_id, window_id) DO NOTHING",
-            params![from.0],
+            &format!(
+                "INSERT INTO main.quota_snapshot
+                     (poll_id, window_id, label, unit, used, limit_val, reset_at)
+                 SELECT s.poll_id, s.window_id, s.label, s.unit, s.used, s.limit_val, s.reset_at
+                 FROM source.quota_snapshot s
+                 JOIN source.poll_event e ON e.id = s.poll_id WHERE {SELECTED}
+                 ON CONFLICT(poll_id, window_id) DO NOTHING"
+            ),
+            selected,
         )?;
         tx.execute(
-            "INSERT INTO main.window_rollover
-                 (poll_id, window_id, account_id, observed_at, kind, prev_reset_at,
-                  new_reset_at, prev_used, new_used, prev_observed_at)
-             SELECT poll_id, window_id, ?1, observed_at, kind, prev_reset_at,
-                    new_reset_at, prev_used, new_used, prev_observed_at
-             FROM source.window_rollover WHERE account_id = ?2
-             ON CONFLICT(poll_id, window_id) DO NOTHING",
-            params![into.id.0, from.0],
+            &format!(
+                "INSERT INTO main.window_rollover
+                     (poll_id, window_id, account_id, observed_at, kind, prev_reset_at,
+                      new_reset_at, prev_used, new_used, prev_observed_at)
+                 SELECT r.poll_id, r.window_id, ?1, r.observed_at, r.kind, r.prev_reset_at,
+                        r.new_reset_at, r.prev_used, r.new_used, r.prev_observed_at
+                 FROM source.window_rollover r
+                 JOIN source.poll_event e ON e.id = r.poll_id
+                 WHERE {SELECTED} AND {COMPARED_WITHIN}
+                 ON CONFLICT(poll_id, window_id) DO NOTHING"
+            ),
+            selected,
         )?;
-        // Every source row must now be here, whether this run or an earlier
-        // one brought it: the source may be deleted on the strength of this.
+        let omitted: i64 = tx.query_row(
+            &format!(
+                "SELECT COUNT(*) FROM source.window_rollover r
+                 JOIN source.poll_event e ON e.id = r.poll_id
+                 WHERE {SELECTED} AND NOT {COMPARED_WITHIN}"
+            ),
+            selected,
+            |row| row.get(0),
+        )?;
+        // Every source row asked for must now be here, whether this run or an
+        // earlier one brought it: the source may be deleted on the strength of
+        // this.
         let missing: i64 = tx.query_row(
-            "SELECT
-               (SELECT COUNT(*) FROM source.poll_event s
-                WHERE s.account_id = ?2 AND NOT EXISTS
-                  (SELECT 1 FROM main.poll_event m WHERE m.id = s.id AND m.account_id = ?1))
-             + (SELECT COUNT(*) FROM source.quota_snapshot s
-                JOIN source.poll_event e ON e.id = s.poll_id
-                WHERE e.account_id = ?2 AND NOT EXISTS
-                  (SELECT 1 FROM main.quota_snapshot m
-                   WHERE m.poll_id = s.poll_id AND m.window_id = s.window_id))
-             + (SELECT COUNT(*) FROM source.window_rollover s
-                WHERE s.account_id = ?2 AND NOT EXISTS
-                  (SELECT 1 FROM main.window_rollover m
-                   WHERE m.poll_id = s.poll_id AND m.window_id = s.window_id
-                     AND m.account_id = ?1))",
-            params![into.id.0, from.0],
+            &format!(
+                "SELECT
+                   (SELECT COUNT(*) FROM source.poll_event e
+                    WHERE {SELECTED} AND NOT EXISTS
+                      (SELECT 1 FROM main.poll_event m WHERE m.id = e.id AND m.account_id = ?1))
+                 + (SELECT COUNT(*) FROM source.quota_snapshot s
+                    JOIN source.poll_event e ON e.id = s.poll_id
+                    WHERE {SELECTED} AND NOT EXISTS
+                      (SELECT 1 FROM main.quota_snapshot m
+                       WHERE m.poll_id = s.poll_id AND m.window_id = s.window_id))
+                 + (SELECT COUNT(*) FROM source.window_rollover r
+                    JOIN source.poll_event e ON e.id = r.poll_id
+                    WHERE {SELECTED} AND {COMPARED_WITHIN} AND NOT EXISTS
+                      (SELECT 1 FROM main.window_rollover m
+                       WHERE m.poll_id = r.poll_id AND m.window_id = r.window_id
+                         AND m.account_id = ?1))"
+            ),
+            selected,
             |row| row.get(0),
         )?;
         if missing > 0 {
@@ -270,6 +464,7 @@ impl Storage {
             from: from.clone(),
             extent: source,
             added: added as u64,
+            omitted_rollovers: count(omitted),
         })
     }
 
@@ -302,7 +497,7 @@ impl Storage {
             }
             Some(_) => {}
         }
-        let extent = extent_in(&tx, "main", from)?;
+        let extent = extent_in(&tx, "main", from, &HistoryRange::default())?;
         Self::ensure_account(&tx, into)?;
         for table in ["poll_event", "window_rollover"] {
             tx.execute(
@@ -316,6 +511,7 @@ impl Storage {
             from: from.clone(),
             added: extent.polls,
             extent,
+            omitted_rollovers: 0,
         })
     }
 }
@@ -407,7 +603,7 @@ mod tests {
         dry_run: bool,
     ) -> Result<Transfer, StorageError> {
         let targets = [(AccountId::from("claude:default"), into.clone())];
-        let mut done = dest.import_history(path, &targets, dry_run)?;
+        let mut done = dest.import_history(path, &targets, &HistoryRange::default(), dry_run)?;
         assert_eq!(done.len(), 1);
         Ok(done.remove(0))
     }
@@ -606,27 +802,36 @@ mod tests {
             targets[0].clone(),
             (recorded[1].id.clone(), account("claude:x")),
         ];
-        dest.import_history(&path, &into_other, false).unwrap();
+        dest.import_history(&path, &into_other, &HistoryRange::default(), false)
+            .unwrap();
         dest.merge_account(&AccountId::from("claude:a:o"), &account("claude:x"))
             .unwrap();
-        assert!(dest.import_history(&path, &targets, false).is_err());
+        assert!(dest
+            .import_history(&path, &targets, &HistoryRange::default(), false)
+            .is_err());
 
         let mut dest = Storage::open_in_memory().unwrap();
-        let done = dest.import_history(&path, &targets, false).unwrap();
+        let done = dest
+            .import_history(&path, &targets, &HistoryRange::default(), false)
+            .unwrap();
         assert_eq!(done.iter().map(|t| t.added).collect::<Vec<_>>(), [3, 3]);
         for id in ["claude:a:o", "claude:second"] {
             let extent = dest.extent(&AccountId::from(id)).unwrap();
             assert_eq!((extent.polls, extent.snapshots), (3, 2), "{id}");
             assert_eq!(rollovers(&dest, id), 1, "{id}");
         }
-        let again = dest.import_history(&path, &targets, false).unwrap();
+        let again = dest
+            .import_history(&path, &targets, &HistoryRange::default(), false)
+            .unwrap();
         assert!(again.iter().all(|t| t.added == 0));
 
         // Two of them may turn out to be one account.
         let mut dest = Storage::open_in_memory().unwrap();
         let one = account("claude:second");
         let targets = targets.map(|(from, _)| (from, one.clone()));
-        let done = dest.import_history(&path, &targets, false).unwrap();
+        let done = dest
+            .import_history(&path, &targets, &HistoryRange::default(), false)
+            .unwrap();
         assert_eq!(done.iter().map(|t| t.added).collect::<Vec<_>>(), [3, 3]);
         assert_eq!(dest.extent(&one.id).unwrap().polls, 6);
     }
@@ -690,5 +895,275 @@ mod tests {
             .merge_account(&AccountId::from("claude:nope"), &a)
             .is_err());
         assert_eq!(storage.extent(&a.id).unwrap().polls, 3);
+    }
+
+    /// Hour `hour` of a made-up history.
+    fn at(hour: i64) -> DateTime<Utc> {
+        millis_to_ts(1_785_000_000_000) + chrono::Duration::hours(hour)
+    }
+
+    fn hours(from: Option<i64>, until: Option<i64>) -> HistoryRange {
+        HistoryRange {
+            from: from.map(at),
+            until: until.map(at),
+        }
+    }
+
+    /// A successful poll at each `(hour, used, reset hour)`, with the rollovers
+    /// the daemon would have detected.
+    fn readings(path: &Path, polls: &[(i64, f64, Option<i64>)]) {
+        let mut storage = Storage::open(path).unwrap();
+        storage.upsert_account(&account("claude:default")).unwrap();
+        let mut prev: Option<(DateTime<Utc>, Vec<QuotaWindow>)> = None;
+        for (hour, used, reset) in polls {
+            let windows = vec![QuotaWindow {
+                id: WindowId::from("weekly"),
+                label: "Weekly".into(),
+                scope: WindowScope::AccountWide,
+                reset_kind: ResetKind::Rolling(Duration::from_secs(7 * 86_400)),
+                unit: QuotaUnit::Percent,
+                used: *used,
+                limit: Some(100.0),
+                reset_at: reset.map(at),
+            }];
+            let outcome = PollOutcome::Success {
+                windows: windows.clone(),
+            };
+            let mut e = event("claude:default", outcome);
+            e.ts = at(*hour);
+            e.id = PollId(ulid::Ulid::from_parts(
+                e.ts.timestamp_millis() as u64,
+                ulid::Ulid::new().random(),
+            ));
+            let rollovers = prev.as_ref().map_or_else(Vec::new, |(ts, before)| {
+                crate::rollover::detect(&e.account, before, &windows, e.id, Some(*ts), e.ts)
+            });
+            storage.record_poll(&e, &windows, &rollovers).unwrap();
+            prev = Some((e.ts, windows));
+        }
+    }
+
+    /// One account, another from hour 2 to hour 4, and the first again, whose
+    /// week then ends on schedule.
+    const MIXED: [(i64, f64, Option<i64>); 7] = [
+        (0, 40.0, Some(100)),
+        (1, 41.0, Some(100)),
+        (2, 5.0, Some(60)),
+        (3, 6.0, Some(60)),
+        (4, 42.0, Some(100)),
+        (5, 43.0, Some(100)),
+        (101, 1.0, Some(268)),
+    ];
+
+    fn switches(path: &Path, range: &HistoryRange) -> Vec<(DateTime<Utc>, DateTime<Utc>)> {
+        let account = AccountId::from("claude:default");
+        Storage::likely_switches(path, &account, &WindowId::from("weekly"), range)
+            .unwrap()
+            .into_iter()
+            .map(|s| (s.before.ts, s.after.ts))
+            .collect()
+    }
+
+    fn import_range(
+        dest: &mut Storage,
+        path: &Path,
+        into: &str,
+        range: &HistoryRange,
+    ) -> Result<Transfer, StorageError> {
+        let targets = [(AccountId::from("claude:default"), account(into))];
+        Ok(dest.import_history(path, &targets, range, false)?.remove(0))
+    }
+
+    /// Every rollover recorded for `id`, by the hour it was seen at.
+    fn rollover_times(storage: &Storage, id: &str) -> Vec<DateTime<Utc>> {
+        storage
+            .rollovers(&AccountId::from(id), None, at(-1), at(1000))
+            .unwrap()
+            .into_iter()
+            .map(|r| r.observed_at)
+            .collect()
+    }
+
+    #[test]
+    fn a_mixed_history_is_split_without_the_resets_between_accounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.db");
+        readings(&path, &MIXED);
+        let mut dest = Storage::open_in_memory().unwrap();
+
+        let parts = [
+            ("claude:a:o", hours(None, Some(2)), (2, 0)),
+            ("claude:b:o", hours(Some(2), Some(4)), (2, 1)),
+            ("claude:a:o", hours(Some(4), None), (3, 1)),
+        ];
+        for (into, range, expected) in &parts {
+            let done = import_range(&mut dest, &path, into, range).unwrap();
+            assert_eq!((done.added, done.omitted_rollovers), *expected, "{range:?}");
+            assert_eq!(done.extent.polls, done.extent.snapshots);
+            let again = import_range(&mut dest, &path, into, range).unwrap();
+            assert_eq!((again.added, again.extent), (0, done.extent));
+        }
+        let extent = |id| dest.extent(&AccountId::from(id)).unwrap();
+        assert_eq!(extent("claude:a:o").polls, 5);
+        assert_eq!(extent("claude:b:o").polls, 2);
+        assert_eq!(
+            rollover_times(&dest, "claude:a:o"),
+            [at(101)],
+            "the real reset stays, the switch back does not"
+        );
+        assert!(rollover_times(&dest, "claude:b:o").is_empty());
+
+        // The whole of it, imported as one, keeps all three.
+        let mut whole = Storage::open_in_memory().unwrap();
+        let done = import_range(&mut whole, &path, "claude:x", &HistoryRange::default()).unwrap();
+        assert_eq!((done.added, done.omitted_rollovers), (7, 0));
+        assert_eq!(rollover_times(&whole, "claude:x"), [at(2), at(4), at(101)]);
+    }
+
+    /// Rows older than the column that says what they were compared with.
+    #[test]
+    fn a_rollover_without_a_recorded_predecessor_is_judged_by_the_poll_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.db");
+        readings(&path, &MIXED);
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("UPDATE window_rollover SET prev_observed_at = NULL")
+            .unwrap();
+        let mut dest = Storage::open_in_memory().unwrap();
+        let range = hours(Some(4), None);
+        let done = import_range(&mut dest, &path, "claude:a:o", &range).unwrap();
+        assert_eq!((done.added, done.omitted_rollovers), (3, 1));
+        assert_eq!(rollover_times(&dest, "claude:a:o"), [at(101)]);
+    }
+
+    /// Only the polls asked for count as someone else's.
+    #[test]
+    fn a_part_is_refused_only_for_polls_of_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.db");
+        readings(&path, &MIXED);
+        let mut dest = Storage::open_in_memory().unwrap();
+        import_range(&mut dest, &path, "claude:a:o", &hours(None, Some(2))).unwrap();
+        let overlapping = hours(Some(1), Some(4));
+        let err = import_range(&mut dest, &path, "claude:b:o", &overlapping).unwrap_err();
+        assert!(err.to_string().starts_with("1 of these polls"), "{err}");
+        assert_eq!(dest.accounts().unwrap().len(), 1);
+        import_range(&mut dest, &path, "claude:b:o", &hours(Some(2), Some(4))).unwrap();
+    }
+
+    #[test]
+    fn a_range_takes_only_the_accounts_with_polls_in_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.db");
+        readings(&path, &MIXED);
+        // Recorded now, long after the others.
+        record(&mut Storage::open(&path).unwrap(), "claude:second");
+        let targets = [
+            (AccountId::from("claude:default"), account("claude:a:o")),
+            (AccountId::from("claude:second"), account("claude:second")),
+        ];
+        let mut dest = Storage::open_in_memory().unwrap();
+        let mut run = |range| dest.import_history(&path, &targets, &range, false);
+        let err = run(hours(Some(6), Some(7))).unwrap_err();
+        assert!(err.to_string().contains("no polls"), "{err}");
+        let done = run(hours(None, Some(2))).unwrap();
+        assert_eq!(done.iter().map(|t| t.added).collect::<Vec<_>>(), [2, 0]);
+        assert_eq!(dest.accounts().unwrap(), [account("claude:a:o")]);
+    }
+
+    #[test]
+    fn a_reset_that_moves_before_it_is_due_is_a_likely_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.db");
+        readings(&path, &MIXED);
+        assert_eq!(
+            switches(&path, &HistoryRange::default()),
+            [(at(1), at(2)), (at(3), at(4))]
+        );
+        // A boundary already declared is not reported again.
+        assert_eq!(switches(&path, &hours(None, Some(4))), [(at(1), at(2))]);
+        assert!(switches(&path, &hours(Some(4), None)).is_empty());
+    }
+
+    #[test]
+    fn what_one_account_does_is_not_a_likely_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, polls) in [
+            // Due, then idle until the next week starts at another hour.
+            ("idle", vec![(0, 90.0, Some(10)), (30, 1.0, Some(198))]),
+            // The same schedule, a week early.
+            ("early", vec![(0, 90.0, Some(10)), (1, 0.0, Some(178))]),
+            ("collapsed", vec![(0, 90.0, Some(10)), (1, 0.0, Some(10))]),
+            ("unpublished", vec![(0, 90.0, None), (1, 0.0, Some(10))]),
+        ] {
+            let path = dir.path().join(name);
+            readings(&path, &polls);
+            assert!(
+                switches(&path, &HistoryRange::default()).is_empty(),
+                "{name}"
+            );
+        }
+        // Drift within the tolerance, on either side of a whole week.
+        let reading = |reset_at| SwitchReading {
+            ts: at(0),
+            used: 1.0,
+            reset_at,
+        };
+        for minutes in [-1, 1, 7 * 24 * 60 - 1, 7 * 24 * 60 + 1] {
+            let moved = at(100) + chrono::Duration::minutes(minutes);
+            assert_eq!(
+                LikelySwitch::between(reading(at(100)), reading(moved)),
+                None,
+                "{minutes}"
+            );
+        }
+        // Another account need not have used a different share of its week.
+        assert!(LikelySwitch::between(reading(at(100)), reading(at(90))).is_some());
+    }
+
+    /// The polls in between may be either account's, so the first of them is
+    /// the earliest point of the switch: also where the weekly window itself
+    /// is missing, but not where the poll failed.
+    #[test]
+    fn a_switch_is_found_across_readings_without_a_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.db");
+        readings(
+            &path,
+            &[
+                (-1, 39.0, None),
+                (0, 40.0, Some(100)),
+                (1, 0.0, Some(100)),
+                (2, 0.0, None),
+                (3, 0.0, None),
+                (4, 1.0, Some(170)),
+                (5, 41.0, Some(100)),
+            ],
+        );
+        let db = Connection::open(&path).unwrap();
+        let hour = |hour| ts_to_millis(at(hour));
+        db.execute(
+            "UPDATE poll_event SET error = 'timeout' WHERE ts = ?1",
+            [hour(1)],
+        )
+        .unwrap();
+        db.execute(
+            "DELETE FROM quota_snapshot
+             WHERE poll_id IN (SELECT id FROM poll_event WHERE ts IN (?1, ?2))",
+            [hour(1), hour(2)],
+        )
+        .unwrap();
+        let found: Vec<_> = Storage::likely_switches(
+            &path,
+            &AccountId::from("claude:default"),
+            &WindowId::from("weekly"),
+            &HistoryRange::default(),
+        )
+        .unwrap()
+        .into_iter()
+        .map(|s| (s.before.ts, s.earliest, s.unclear, s.after.ts))
+        .collect();
+        assert_eq!(found, [(at(0), at(2), 2, at(4)), (at(4), at(5), 0, at(5))]);
     }
 }
