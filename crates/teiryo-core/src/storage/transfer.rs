@@ -1,14 +1,15 @@
 //! Moving recorded history between accounts and between databases.
 //!
-//! Both operations are one transaction: they either move everything they
-//! counted or leave the database as it was. Poll ids are ULIDs, unique across
+//! An import and a merge are one transaction each: they either move everything
+//! they counted or leave the database as it was. An export only reads. Poll ids are ULIDs, unique across
 //! machines, which is what makes an import safe to repeat and a mix-up
 //! between two accounts detectable.
 
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::backup::{Backup, StepResult};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 
 use super::{millis_to_ts, ts_to_millis, Storage, StorageError};
 use crate::domain::{Account, AccountId, WindowId};
@@ -164,7 +165,86 @@ fn extent_in(
     })
 }
 
+/// Refuse a path without a database, which opening it would create.
+fn check_exists(database: &Path) -> Result<(), StorageError> {
+    if database.is_file() {
+        return Ok(());
+    }
+    Err(StorageError::Transfer(format!(
+        "no database at {}",
+        database.display()
+    )))
+}
+
+/// The accounts with a history in the database `conn` is open on, after
+/// checking that it is sound.
+fn accounts_with_history(conn: &Connection) -> Result<Vec<Account>, StorageError> {
+    let verdict: String = conn.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+    if verdict != "ok" {
+        return Err(StorageError::Corrupt(verdict));
+    }
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT e.account_id, e.provider, COALESCE(a.label, e.account_id)
+         FROM poll_event e LEFT JOIN account a ON a.id = e.account_id
+         ORDER BY e.account_id",
+    )?;
+    let found: Vec<Account> = stmt
+        .query_map([], |row| {
+            Ok(Account {
+                id: AccountId(row.get(0)?),
+                provider: row.get(1)?,
+                label: row.get(2)?,
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    if found.is_empty() {
+        return Err(StorageError::Transfer(
+            "the database holds no history".into(),
+        ));
+    }
+    Ok(found)
+}
+
 impl Storage {
+    /// Write a copy of the database at `source` to `dest`, a new file, and
+    /// return the accounts with a history in it and how much each has.
+    ///
+    /// The copy is one consistent state, whatever is writing to `source`
+    /// meanwhile, and needs no write-ahead log beside it. `source` is only
+    /// read: its schema stays as it is, and so does the copy's.
+    pub fn export(
+        source: &Path,
+        dest: &Path,
+    ) -> Result<Vec<(Account, HistoryExtent)>, StorageError> {
+        check_exists(source)?;
+        if dest.exists() {
+            return Err(StorageError::Transfer(format!(
+                "{} exists already",
+                dest.display()
+            )));
+        }
+        let from = Connection::open_with_flags(
+            source,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        let mut to = Connection::open(dest)?;
+        // Every page in one step, so under one read lock: between steps, a
+        // write by another process would start the copy over.
+        let step = Backup::new(&from, &mut to)?.step(-1)?;
+        if step != StepResult::Done {
+            return Err(StorageError::Transfer(format!(
+                "the database is in use ({step:?}); try again"
+            )));
+        }
+        accounts_with_history(&to)?
+            .into_iter()
+            .map(|account| {
+                let extent = extent_in(&to, "main", &account.id, &HistoryRange::default())?;
+                Ok((account, extent))
+            })
+            .collect()
+    }
+
     /// How much history `account` has.
     pub fn extent(&self, account: &AccountId) -> Result<HistoryExtent, StorageError> {
         extent_in(&self.conn, "main", account, &HistoryRange::default())
@@ -238,40 +318,8 @@ impl Storage {
     ///
     /// `source` is opened for writing: **pass a copy**, never the only one.
     pub fn accounts_recorded_in(source: &Path) -> Result<Vec<Account>, StorageError> {
-        // `open` would create a missing file, and import nothing from it.
-        if !source.is_file() {
-            return Err(StorageError::Transfer(format!(
-                "no database at {}",
-                source.display()
-            )));
-        }
-        let storage = Storage::open(source)?;
-        let verdict: String = storage
-            .conn
-            .query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
-        if verdict != "ok" {
-            return Err(StorageError::Corrupt(verdict));
-        }
-        let mut stmt = storage.conn.prepare(
-            "SELECT DISTINCT e.account_id, e.provider, COALESCE(a.label, e.account_id)
-             FROM poll_event e LEFT JOIN account a ON a.id = e.account_id
-             ORDER BY e.account_id",
-        )?;
-        let found: Vec<Account> = stmt
-            .query_map([], |row| {
-                Ok(Account {
-                    id: AccountId(row.get(0)?),
-                    provider: row.get(1)?,
-                    label: row.get(2)?,
-                })
-            })?
-            .collect::<Result<_, _>>()?;
-        if found.is_empty() {
-            return Err(StorageError::Transfer(
-                "the database holds no history".into(),
-            ));
-        }
-        Ok(found)
+        check_exists(source)?;
+        accounts_with_history(&Storage::open(source)?.conn)
     }
 
     /// Copy the history in the database at `source` into this one. `targets`
@@ -741,6 +789,63 @@ mod tests {
         let err = import(&mut dest, &path, &into, false).unwrap_err();
         assert!(err.to_string().contains("2 rows"), "{err}");
         assert_eq!(dest.extent(&into.id).unwrap().polls, 0);
+    }
+
+    /// Also of a database a daemon is in the middle of writing to, whose last
+    /// polls are only in the write-ahead log.
+    #[test]
+    fn an_export_is_what_was_committed_and_leaves_the_source_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.db");
+        let mut writer = Storage::open(&path).unwrap();
+        record(&mut writer, "claude:default");
+        // The schema of an older daemon.
+        writer
+            .conn
+            .execute_batch("ALTER TABLE window_rollover DROP COLUMN prev_observed_at")
+            .unwrap();
+        let wal = dir.path().join("source.db-wal");
+        let read = || (std::fs::read(&path).unwrap(), std::fs::read(&wal).unwrap());
+        let tx = writer.conn.transaction().unwrap();
+        tx.execute("DELETE FROM window_rollover", []).unwrap();
+        let before = read();
+        assert!(!before.1.is_empty());
+
+        let copy = dir.path().join("copy.db");
+        let exported = Storage::export(&path, &copy).unwrap();
+
+        assert_eq!(read(), before, "the source was written to");
+        assert!(!dir.path().join("copy.db-wal").exists());
+        let [(of, extent)] = &exported[..] else {
+            panic!("one account became {}", exported.len());
+        };
+        assert_eq!(*of, account("claude:default"));
+        assert_eq!((extent.polls, extent.snapshots), (3, 2));
+        tx.rollback().unwrap();
+
+        let mut dest = Storage::open_in_memory().unwrap();
+        let done = import(&mut dest, &copy, &account("claude:a:o"), false).unwrap();
+        assert_eq!(done.extent, *extent);
+        assert_eq!(rollovers(&dest, "claude:a:o"), 1);
+    }
+
+    #[test]
+    fn an_export_needs_a_history_and_replaces_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (none, copy) = (dir.path().join("none.db"), dir.path().join("copy.db"));
+        let err = Storage::export(&none, &copy).unwrap_err();
+        assert!(err.to_string().contains("no database"), "{err}");
+        assert!(!none.exists() && !copy.exists());
+
+        let empty = dir.path().join("empty.db");
+        drop(Storage::open(&empty).unwrap());
+        let err = Storage::export(&empty, &copy).unwrap_err();
+        assert!(err.to_string().contains("no history"), "{err}");
+
+        let path = source(dir.path());
+        std::fs::write(&copy, "kept").unwrap();
+        assert!(Storage::export(&path, &copy).is_err());
+        assert_eq!(std::fs::read(&copy).unwrap(), b"kept");
     }
 
     #[test]

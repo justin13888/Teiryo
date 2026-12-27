@@ -42,7 +42,30 @@ Stop it with `systemctl --user stop teiryod`. If a client stops the daemon inste
 
 ## Importing history
 
-`teiryod account import DIR` adds the history of another teiryo: another user's, another host's, or an old backup. `DIR` needs `teiryo.db`, and `teiryo.db-wal` if there is one. Every account in it is imported as itself, so a copy of `~/.local/share/teiryo` made with teiryod stopped is enough.
+`teiryod account export DIR` writes the history of the user who runs it to a new folder, and `teiryod account import DIR` adds it to another teiryo: another user's, or another host's. Every account in it is imported as itself. No login is exported.
+
+```bash
+teiryod account export ~/teiryo-export   # as the user whose history it is
+```
+
+teiryod may be running meanwhile. To import it as another user of the same host, fetch it as that user, into a folder that does not exist yet:
+
+```bash
+u=USER; in=~/teiryo-export-$u   # USER is whose export it is
+mkdir -m 700 "$in" && sudo cp -r "$(getent passwd "$u" | cut -d: -f6)/teiryo-export/." "$in" && sudo chown -R "$(id -un)": "$in"
+```
+
+Then, with the importing user's teiryod stopped:
+
+```bash
+teiryod account import ~/teiryo-export-USER --dry-run
+teiryod account import ~/teiryo-export-USER
+systemctl --user start teiryod   # if it is a service; otherwise open teiryo
+```
+
+**An export does not stop the teiryod it came from**, which goes on polling, and what it records later is not in the export. To retire that one, quit every `teiryo` that uses it, also each `teiryo --ssh` from another user or host: those start it again within seconds. Stop it with `systemctl --user stop teiryod` or `pkill -x -u "$USER" teiryod`, then export and fetch once more, with new folder names, and import that. That adds only what is missing.
+
+### Whose history it is
 
 Versions that read `~/.claude` recorded any login as `claude:default`. For a history from one of those, `DIR` also needs `identity.json`, which says whose it is:
 
@@ -50,29 +73,40 @@ Versions that read `~/.claude` recorded any login as `claude:default`. For a his
 {"accountUuid": "…", "organizationUuid": "…", "emailAddress": "…"}
 ```
 
-To make one for user `$u`, whose Claude Code is signed in to the account that was polled:
+`export` writes it from `~/.claude.json`: it is the account that Claude Code is signed in to now. If another one was polled, delete the file and import with `--into`. If nobody is signed in, there is no file and `--into` is needed.
+
+### From a version without `export`
+
+If that user's teiryod does not know `account export`, run this as that user instead. It needs Python 3.7 or later, makes the same `~/teiryo-export`, and is as safe while teiryod runs:
 
 ```bash
-umask 077; out=~/teiryo-export; mkdir -p "$out/$u"; h=$(getent passwd "$u" | cut -d: -f6)
-sudo pkill -x -u "$u" teiryo; sudo pkill -x -u "$u" teiryod; sleep 2
-sudo sh -c 'cp "$1"/.local/share/teiryo/teiryo.db* "$2"/' _ "$h" "$out/$u"
-sudo python3 -I -c 'import json,sys; a=json.load(open(sys.argv[1])).get("oauthAccount") or {}; print(json.dumps({k: a.get(k) for k in ("accountUuid","organizationUuid","emailAddress")}))' "$h/.claude.json" > "$out/$u/identity.json"
-sudo chown -R "$(id -un)": "$out"
+python3 -I - <<'EOF'
+import json, os, pathlib, sqlite3
+os.umask(0o077)
+home = pathlib.Path.home()
+out = home / "teiryo-export"
+out.mkdir()  # fails if there is one already
+source = sqlite3.connect((home / ".local/share/teiryo/teiryo.db").as_uri() + "?mode=ro", uri=True)
+copy = sqlite3.connect(str(out / "teiryo.db"))
+source.backup(copy)
+copy.close()
+account = json.loads((home / ".claude.json").read_text()).get("oauthAccount") or {}
+ids = {k: account.get(k) for k in ("accountUuid", "organizationUuid", "emailAddress")}
+(out / "identity.json").write_text(json.dumps(ids))
+EOF
 ```
 
-This copies no login. Then, with teiryod stopped:
+For a second export, change `teiryo-export` in it. If it fails on a missing `.claude.json`, the history is exported all the same, and importing it needs `--into`.
 
-```bash
-teiryod account import ~/teiryo-export/USER --dry-run
-teiryod account import ~/teiryo-export/USER
-systemctl --user start teiryod   # if it is a service; otherwise open teiryo
-```
+Do not copy `teiryo.db*` with `cp` while teiryod may be running: the copy can be damaged. With it stopped for certain, such a copy or an old backup can be imported too. `DIR` needs `teiryo.db`, and `teiryo.db-wal` if there is one.
+
+### Good to know
 
 - The order does not matter: an account can be imported before or after it is added.
 - Importing works on a copy, and importing again adds only what is missing.
 - `(new here)` after an id means that no account had it before. If you expected one to, check the id before you import without `--dry-run`.
 - `--into ACCOUNT` names the account of a `claude:default` history instead. It is refused when `identity.json` names a different one, or when the history already has an account id of its own.
-- If `identity.json` has no ids (that user had logged out), pass `--into claude:NAME` to import under a made-up id, and `teiryod account merge claude:NAME ACCOUNT` once the account is known.
+- If `identity.json` is missing or has no ids (that user had logged out), pass `--into claude:NAME` to import under a made-up id, and `teiryod account merge claude:NAME ACCOUNT` once the account is known.
 - `merge` cannot be undone. Copy `teiryo.db*` from `~/.local/share/teiryo` first if you are not sure of the account.
 - An account with a history and no login is **archived**: shown last, with its last readings, and never polled.
 
