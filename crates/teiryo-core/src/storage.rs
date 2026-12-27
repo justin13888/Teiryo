@@ -41,7 +41,8 @@ pub enum StorageError {
     /// A stored value was structurally invalid (e.g. unparseable ULID).
     #[error("corrupt row: {0}")]
     Corrupt(String),
-    /// History could not be imported or merged as asked. Nothing changed.
+    /// History could not be exported, imported or merged as asked. No history
+    /// changed.
     #[error("{0}")]
     Transfer(String),
 }
