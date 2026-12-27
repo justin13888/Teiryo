@@ -12,6 +12,8 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use chrono::{DateTime, TimeZone, Utc};
+use teiryo_core::rollover::detect;
 use teiryo_core::{
     Account, AccountId, PollEvent, PollId, PollOutcome, PollTrigger, QuotaUnit, QuotaWindow,
     ResetKind, Storage, WindowId, WindowScope,
@@ -203,6 +205,16 @@ fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
 /// identity. The returned storage keeps the polls in the write-ahead log, as a
 /// killed daemon would.
 fn backup(dir: &Path, uuid: &str, polls: usize) -> Storage {
+    backup_of(dir, uuid, (0..polls).map(|_| (Utc::now(), 5.0, None)))
+}
+
+/// As [`backup`], of polls that found `used` percent of a week ending at a
+/// given time, with the rollovers the daemon would have recorded.
+fn backup_of(
+    dir: &Path,
+    uuid: &str,
+    polls: impl IntoIterator<Item = (DateTime<Utc>, f64, Option<DateTime<Utc>>)>,
+) -> Storage {
     std::fs::create_dir_all(dir).unwrap();
     let mut storage = Storage::open(&dir.join("teiryo.db")).unwrap();
     let account = Account {
@@ -211,20 +223,21 @@ fn backup(dir: &Path, uuid: &str, polls: usize) -> Storage {
         label: "default".into(),
     };
     storage.upsert_account(&account).unwrap();
-    for _ in 0..polls {
+    let mut prev: Option<(DateTime<Utc>, Vec<QuotaWindow>)> = None;
+    for (ts, used, reset_at) in polls {
         let windows = vec![QuotaWindow {
             id: WindowId::from("weekly"),
             label: "Weekly".into(),
             scope: WindowScope::AccountWide,
             reset_kind: ResetKind::Rolling(Duration::from_secs(7 * 86_400)),
             unit: QuotaUnit::Percent,
-            used: 5.0,
+            used,
             limit: Some(100.0),
-            reset_at: None,
+            reset_at,
         }];
         let event = PollEvent {
             id: PollId::generate(),
-            ts: chrono::Utc::now(),
+            ts,
             provider: "claude".into(),
             account: account.id.clone(),
             trigger: PollTrigger::Scheduled,
@@ -233,7 +246,13 @@ fn backup(dir: &Path, uuid: &str, polls: usize) -> Storage {
             },
             latency_ms: 1,
         };
-        storage.record_poll(&event, &windows, &[]).unwrap();
+        let rollovers = prev.as_ref().map_or_else(Vec::new, |(before, old)| {
+            detect(&account.id, old, &windows, event.id, Some(*before), ts)
+        });
+        storage.record_poll(&event, &windows, &rollovers).unwrap();
+        prev = Some((ts, windows));
+        // Ids are in the order of time only across milliseconds.
+        std::thread::sleep(Duration::from_millis(2));
     }
     std::fs::write(
         dir.join("identity.json"),
@@ -507,6 +526,94 @@ fn a_database_of_several_accounts_is_restored_as_it_was() {
     let out = scratch.ok(&["import", copy]);
     assert_eq!(out.matches("Already had 2 polls").count(), 2, "{out}");
     assert!(!out.contains("new here"), "{out}");
+}
+
+/// Claude Code was switched to another account and back: the switches are
+/// pointed out, and the times given split the history as they are.
+#[test]
+fn a_history_of_two_accounts_is_warned_about_and_imported_in_parts() {
+    let scratch = Scratch::new();
+    let dir = scratch.path("backup");
+    let at = |hour| {
+        Utc.with_ymd_and_hms(2026, 1, 5, 0, 0, 0).unwrap()
+            + chrono::Duration::hours(hour)
+            + chrono::Duration::milliseconds(123)
+    };
+    let (home, work) = (Some(at(100)), Some(at(60)));
+    let polls = [
+        (at(0), 40.0, home),
+        (at(1), 41.0, home),
+        (at(2), 5.0, work),
+        (at(3), 42.0, home),
+        (at(4), 43.0, home),
+    ];
+    drop(backup_of(&dir, HOME_UUID, polls));
+    let dir = dir.to_str().unwrap();
+    let work_id = id_of(WORK_UUID);
+
+    let out = scratch.ok(&["import", dir, "--dry-run"]);
+    assert!(out.starts_with("Would import 5 polls"), "{out}");
+    assert!(out.contains("Warning:"), "{out}");
+    assert!(out.contains("used 41% -> 5%"), "{out}");
+    assert!(!out.contains("restore a copy"), "{out}");
+    // Each switch is on a line of its own that starts with its time.
+    let times: Vec<&str> = out
+        .lines()
+        .filter(|line| line.contains("(the reading before:"))
+        .map(|line| line.split_whitespace().next().unwrap())
+        .collect();
+    let [away, back] = times[..] else {
+        panic!("not two switches: {out}");
+    };
+    for (time, hour) in [(away, 2), (back, 3)] {
+        assert_eq!(DateTime::parse_from_rfc3339(time).unwrap(), at(hour));
+    }
+
+    // Whole, it is what identity.json says it is.
+    let err = scratch.refused(&["import", dir, "--into", &work_id]);
+    assert!(err.contains("--from"), "{err}");
+
+    let out = scratch.ok(&["import", dir, "--until", away]);
+    assert!(out.starts_with("Imported 2 polls"), "{out}");
+    assert!(out.contains(&id_of(HOME_UUID)), "{out}");
+    assert!(!out.contains("Warning:"), "{out}");
+    let part = ["--from", away, "--until", back, "--into", &work_id];
+    let out = scratch.ok(&[&["import", dir][..], &part].concat());
+    assert!(out.starts_with("Imported 1 polls"), "{out}");
+    assert!(out.contains("before --from: 1"), "{out}");
+    let out = scratch.ok(&["import", dir, "--from", back]);
+    assert!(out.starts_with("Imported 2 polls"), "{out}");
+    let err = scratch.refused(&["import", dir, "--from", "2027-01-01"]);
+    assert!(err.contains("no polls in that time range"), "{err}");
+
+    let storage = Storage::open(&scratch.data().join("teiryo.db")).unwrap();
+    for (uuid, polls) in [(HOME_UUID, 4), (WORK_UUID, 1)] {
+        let id = AccountId(id_of(uuid));
+        assert_eq!(storage.extent(&id).unwrap().polls, polls);
+        let resets = storage.rollovers(&id, None, at(-1), at(1000)).unwrap();
+        assert!(resets.is_empty(), "{resets:?}");
+    }
+}
+
+/// The warning does not stop an import, and says that it is done. One whose
+/// owner a sign-in named is not doubted.
+#[test]
+fn a_whole_import_only_warns_and_a_known_account_is_not_doubted() {
+    let scratch = Scratch::new();
+    let dir = scratch.path("backup");
+    let at = |hour| Utc::now() + chrono::Duration::hours(hour);
+    let polls = [(at(0), 40.0, Some(at(100))), (at(1), 5.0, Some(at(60)))];
+    drop(backup_of(&dir, HOME_UUID, polls));
+    let out = scratch.ok(&["import", dir.to_str().unwrap()]);
+    assert!(out.starts_with("Imported 2 polls"), "{out}");
+    assert!(out.contains("Warning:"), "{out}");
+    assert!(out.contains("restore a copy"), "{out}");
+
+    let copy = scratch.path("copy");
+    std::fs::rename(scratch.data(), &copy).unwrap();
+    let out = scratch.ok(&["import", copy.to_str().unwrap()]);
+    assert!(out.starts_with("Imported 2 polls"), "{out}");
+    assert!(!out.contains("Warning:"), "{out}");
 }
 
 /// What the user's shell sets for Claude Code must not decide which login a

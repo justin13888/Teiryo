@@ -13,9 +13,11 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context};
-use chrono::{DateTime, Local, Utc};
+use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, SecondsFormat, TimeZone, Utc};
 use serde::Deserialize;
-use teiryo_core::{Account, AccountId, HistoryExtent, HistoryRange, Storage, Transfer};
+use teiryo_core::{
+    Account, AccountId, HistoryExtent, HistoryRange, LikelySwitch, Storage, Transfer, WindowId,
+};
 use teiryo_providers::claude::login::SignIn;
 use teiryo_providers::claude::store::{AccountStore, Identity};
 use teiryo_providers::claude::{ClaudeAdapter, PROVIDER_ID};
@@ -38,14 +40,18 @@ Commands:
           Rename an account
   rm ACCOUNT
           Delete an account's login and stop polling it. Its history stays
-  import DIR [--into ACCOUNT] [--label NAME] [--dry-run]
+  import DIR [--from TIME] [--until TIME] [--into ACCOUNT] [--label NAME]
+         [--dry-run]
           Import the teiryo.db in DIR: each account in it as itself, and one
-          recorded before accounts had ids as the one identity.json names
+          recorded before accounts had ids as the one identity.json names.
+          With --from or --until, only the polls from the one until just
+          before the other, to split a history that mixes accounts
   merge FROM INTO
           Move all history of one account to another
 
-ACCOUNT is an id or a label that `ls` shows. `import` and `merge` need teiryod
-stopped.";
+ACCOUNT is an id or a label that `ls` shows. TIME is 2026-01-31,
+2026-01-31T14:30 or 2026-01-31T14:30:00, in local time, or with an offset as
+in 2026-01-31T14:30:00Z. `import` and `merge` need teiryod stopped.";
 
 /// One parsed `teiryod account` command line.
 #[derive(Debug, PartialEq, Eq)]
@@ -68,6 +74,7 @@ enum Command {
         dir: PathBuf,
         into: Option<String>,
         label: Option<String>,
+        range: HistoryRange,
         dry_run: bool,
     },
     Merge {
@@ -136,6 +143,30 @@ fn operands<const N: usize>(given: Vec<OsString>, names: &str) -> Result<[String
     }
 }
 
+/// The instant `text` names. Without an offset it is local time, and a date
+/// alone is its midnight.
+fn instant(text: &str) -> Result<DateTime<Utc>, String> {
+    if let Ok(at) = DateTime::parse_from_rfc3339(text) {
+        return Ok(at.to_utc());
+    }
+    let local = ["%Y-%m-%dT%H:%M", "%Y-%m-%dT%H:%M:%S%.f"]
+        .iter()
+        .find_map(|format| NaiveDateTime::parse_from_str(text, format).ok())
+        .or_else(|| {
+            let date = NaiveDate::parse_from_str(text, "%Y-%m-%d").ok()?;
+            date.and_hms_opt(0, 0, 0)
+        })
+        .ok_or_else(|| format!("'{text}' is not a time such as 2026-01-31T14:30"))?;
+    // Clocks that are changed skip an hour, or show one twice.
+    Local
+        .from_local_datetime(&local)
+        .single()
+        .map(|at| at.to_utc())
+        .ok_or_else(|| {
+            format!("'{text}' is not one instant in local time; add an offset, such as Z for UTC")
+        })
+}
+
 fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String> {
     let mut args = args.into_iter().peekable();
     let Some(command) = args.next() else {
@@ -169,13 +200,27 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String> {
             Ok(Command::Remove { account })
         }
         Some("import") => {
-            let mut s = split(rest, &["--into", "--label"], &["--dry-run"])?;
+            let mut s = split(
+                rest,
+                &["--from", "--until", "--into", "--label"],
+                &["--dry-run"],
+            )?;
             // A path, so taken as given rather than as text.
             let (Some(dir), true) = (s.operands.pop(), s.operands.is_empty()) else {
                 return Err("this command takes DIR".into());
             };
+            let mut time = |name| s.options.remove(name).map(|t| instant(&t)).transpose();
+            let range = HistoryRange {
+                from: time("--from")?,
+                until: time("--until")?,
+            };
+            if matches!(range, HistoryRange { from: Some(from), until: Some(until) } if from >= until)
+            {
+                return Err("'--from' must be before '--until'".into());
+            }
             Ok(Command::Import {
                 dir: dir.into(),
+                range,
                 into: s.options.remove("--into"),
                 label: s.options.remove("--label"),
                 dry_run: s.options.contains_key("--dry-run"),
@@ -300,16 +345,34 @@ async fn run(command: Command) -> anyhow::Result<String> {
             dir,
             into,
             label,
+            range,
             dry_run,
         } => {
             let known = known(store, &storage)?;
             let copy = Copied::of(&dir)?;
             let context = || format!("importing {}", dir.join("teiryo.db").display());
             let recorded = Storage::accounts_recorded_in(&copy.database).with_context(context)?;
-            let targets =
-                import_targets(&dir, &recorded, into.as_deref(), label.as_deref(), &known)?;
+            let targets = import_targets(
+                &dir,
+                &recorded,
+                into.as_deref(),
+                label.as_deref(),
+                &range,
+                &known,
+            )?;
+            let mut warnings = Vec::new();
+            for (from, _) in &targets {
+                // A sign-in said whose the others are.
+                let switches = if Identity::from_account_id(from).is_none() {
+                    Storage::likely_switches(&copy.database, from, &WindowId::from(WEEKLY), &range)
+                        .with_context(context)?
+                } else {
+                    Vec::new()
+                };
+                warnings.push(switch_warning(&switches, dry_run));
+            }
             let done = storage
-                .import_history(&copy.database, &targets, &HistoryRange::default(), dry_run)
+                .import_history(&copy.database, &targets, &range, dry_run)
                 .with_context(context)?;
             if let (Some(_), false) = (label, dry_run) {
                 for (_, into) in &targets {
@@ -322,9 +385,11 @@ async fn run(command: Command) -> anyhow::Result<String> {
             let mut out: Vec<_> = done
                 .iter()
                 .zip(&targets)
-                .map(|(done, (_, into))| {
+                .zip(&warnings)
+                .filter(|((done, _), _)| done.extent.polls > 0)
+                .map(|((done, (_, into)), warning)| {
                     let new = !known.iter().any(|a| a.id == into.id);
-                    imported(done, into, new, dry_run)
+                    imported(done, into, new, dry_run) + warning
                 })
                 .collect();
             if !dry_run {
@@ -416,6 +481,10 @@ struct IdentityFile {
 /// The id every login was recorded under before accounts were told apart.
 const BEFORE_IDS: &str = "claude:default";
 
+/// The window whose reset tells accounts apart: each account's week ends at
+/// its own weekday and hour.
+const WEEKLY: &str = "weekly";
+
 /// Whose login `dir`'s `identity.json` names; `None` if there is no such file
 /// or it leaves an id out.
 fn identity_in(dir: &Path) -> anyhow::Result<Option<Identity>> {
@@ -433,8 +502,13 @@ fn identity_in(dir: &Path) -> anyhow::Result<Option<Identity>> {
         .and_then(|(account, org)| Identity::new(&account, &org, file.email_address)))
 }
 
-/// The id `--into name` means.
-fn into_id(name: &str, dir: &Path, known: &[Account]) -> anyhow::Result<AccountId> {
+/// The id `--into name` means for `range` of the history in `dir`.
+fn into_id(
+    name: &str,
+    dir: &Path,
+    range: &HistoryRange,
+    known: &[Account],
+) -> anyhow::Result<AccountId> {
     let id = match resolve(name, known) {
         Ok(account) => account.id,
         // An id nobody has yet is how a history without a known owner gets
@@ -451,12 +525,15 @@ fn into_id(name: &str, dir: &Path, known: &[Account]) -> anyhow::Result<AccountI
             _ => return Err(e),
         },
     };
-    // An import into the wrong account cannot be taken back.
-    if Identity::from_account_id(&id).is_some() {
+    // An import into the wrong account cannot be taken back. `identity.json`
+    // names one account, so of a history that mixes several it is right about
+    // one part only, and whoever picks out a part says whose that is.
+    if range.is_all() && Identity::from_account_id(&id).is_some() {
         if let Some(named) = identity_in(dir)?.filter(|named| named.account_id() != id) {
             bail!(
                 "{} says this is the history of {}{}, not {id}; if it is wrong, delete it \
-                 and try again",
+                 and try again, and if the history mixes both, import each part with --from \
+                 and --until",
                 dir.join("identity.json").display(),
                 named.account_id(),
                 named
@@ -479,6 +556,7 @@ fn import_targets(
     recorded: &[Account],
     into: Option<&str>,
     label: Option<&str>,
+    range: &HistoryRange,
     known: &[Account],
 ) -> anyhow::Result<Vec<(AccountId, Account)>> {
     let unnamed = |account: &Account| account.id.0 == BEFORE_IDS;
@@ -496,7 +574,7 @@ fn import_targets(
     for from in recorded {
         // Recorded under a sign-in's own id, so whose it is is known.
         if let (Some(name), true, Some(_)) = (into, alone, Identity::from_account_id(&from.id)) {
-            if into_id(name, dir, known)? != from.id {
+            if into_id(name, dir, range, known)? != from.id {
                 bail!(
                     "this history was recorded as {} ({}), not {name}; leave --into out",
                     from.id,
@@ -505,7 +583,7 @@ fn import_targets(
             }
         }
         let (id, own_label) = match into {
-            Some(name) if alone || unnamed(from) => (into_id(name, dir, known)?, None),
+            Some(name) if alone || unnamed(from) => (into_id(name, dir, range, known)?, None),
             _ if unnamed(from) => {
                 let identity = identity_in(dir)?.ok_or_else(|| {
                     anyhow!(
@@ -581,6 +659,53 @@ fn imported(done: &Transfer, into: &Account, new: bool, dry_run: bool) -> String
     if already > 0 && done.added > 0 {
         let _ = write!(out, "\n  {already} of these polls are here already");
     }
+    if done.omitted_rollovers > 0 {
+        let _ = write!(
+            out,
+            "\n  Resets left out, as they were seen only against a poll before --from: {}",
+            done.omitted_rollovers
+        );
+    }
+    out
+}
+
+/// What to say of an import whose history has these `switches`; nothing for
+/// none. The times can be given to `--from` and `--until` as they are.
+fn switch_warning(switches: &[LikelySwitch], dry_run: bool) -> String {
+    if switches.is_empty() {
+        return String::new();
+    }
+    let exact = |at: DateTime<Utc>| {
+        at.with_timezone(&Local)
+            .to_rfc3339_opts(SecondsFormat::Millis, false)
+    };
+    let reset = |at: DateTime<Utc>| at.with_timezone(&Local).format("%a %Y-%m-%d %H:%M");
+    let mut out = String::from(
+        "\n  Warning: this may be the history of more than one account. Its weekly reset moved \
+         before it was due, as when Claude Code is switched to another account, at:",
+    );
+    for LikelySwitch { before, after } in switches {
+        let _ = write!(
+            out,
+            "\n    {} (the reading before: {})\n      reset {} -> {}, used {:.0}% -> {:.0}%",
+            exact(after.ts),
+            exact(before.ts),
+            reset(before.reset_at),
+            reset(after.reset_at),
+            before.used,
+            after.used
+        );
+    }
+    out.push_str(
+        "\n  If so, import each part by itself, with these times as --from and --until and its \
+         account as --into",
+    );
+    if !dry_run {
+        out.push_str(
+            ". All of it is under one account now; to take that back, restore a copy of \
+             teiryo's own teiryo.db* from before it",
+        );
+    }
     out
 }
 
@@ -637,6 +762,11 @@ fn list(store: &AccountStore, storage: &Storage) -> anyhow::Result<String> {
 mod tests {
     use super::*;
 
+    const ALL: HistoryRange = HistoryRange {
+        from: None,
+        until: None,
+    };
+
     fn parsed(line: &str) -> Result<Command, String> {
         parse(line.split_whitespace().map(OsString::from))
     }
@@ -658,8 +788,32 @@ mod tests {
                 dir: "/x".into(),
                 into: Some("home".into()),
                 label: None,
+                range: HistoryRange::default(),
                 dry_run: true,
             })
+        );
+        let range = |line: &str| match parsed(line) {
+            Ok(Command::Import { range, .. }) => (range.from, range.until),
+            other => panic!("{line}: {other:?}"),
+        };
+        let noon = Utc.with_ymd_and_hms(2026, 1, 31, 12, 0, 0).unwrap();
+        assert_eq!(
+            range("import /x --from 2026-01-31T14:00:00+02:00 --until=2026-01-31T12:00:00.001Z"),
+            (Some(noon), Some(noon + chrono::Duration::milliseconds(1)))
+        );
+        let local = |h, m| {
+            Local
+                .with_ymd_and_hms(2026, 1, 31, h, m, 0)
+                .unwrap()
+                .to_utc()
+        };
+        assert_eq!(
+            range("import /x --from 2026-01-31 --until 2026-01-31T14:30"),
+            (Some(local(0, 0)), Some(local(14, 30)))
+        );
+        assert_eq!(
+            range("import /x --from 2026-01-31T14:30:00"),
+            (Some(local(14, 30)), None)
         );
         assert_eq!(
             parsed("merge a b"),
@@ -692,6 +846,12 @@ mod tests {
             "import",
             "import a b",
             "import a --dry-run=no",
+            "import a --from",
+            "import a --from yesterday",
+            "import a --until 2026-02-30",
+            "import a --from 2026-01-31T14",
+            "import a --from 2026-02-01 --until 2026-01-31",
+            "import a --from 2026-01-31 --until 2026-01-31",
         ] {
             assert!(parsed(line).is_err(), "{line:?} was accepted");
         }
@@ -734,7 +894,7 @@ mod tests {
         let known = [account(&id, "home")];
         let label = |label, known: &[Account]| {
             let old = [account(BEFORE_IDS, "default")];
-            let targets = import_targets(dir.path(), &old, None, label, known).unwrap();
+            let targets = import_targets(dir.path(), &old, None, label, &ALL, known).unwrap();
             let [(from, target)] = &targets[..] else {
                 panic!("one account became {}", targets.len());
             };
@@ -752,7 +912,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let target = |into: Option<&str>| {
             let old = [account(BEFORE_IDS, "default")];
-            import_targets(dir.path(), &old, into, None, &[])
+            import_targets(dir.path(), &old, into, None, &ALL, &[])
                 .map(|targets| targets[0].1.id.0.clone())
                 .map_err(|e| format!("{e:#}"))
         };
@@ -785,12 +945,20 @@ mod tests {
         names_home(dir.path());
         let old = [account(BEFORE_IDS, "default")];
         let known = [account(WORK, "work")];
-        let target = |into: &str| {
-            import_targets(dir.path(), &old, Some(into), None, &known)
+        let target_of = |into: &str, range| {
+            import_targets(dir.path(), &old, Some(into), None, range, &known)
                 .map(|targets| targets[0].1.id.0.clone())
                 .map_err(|e| format!("{e:#}"))
         };
+        let target = |into: &str| target_of(into, &ALL);
         assert!(target("work").unwrap_err().contains(HOME));
+        // The identity is that of one part, and this is said to be another.
+        let part = HistoryRange {
+            from: Some(Utc::now()),
+            until: None,
+        };
+        assert_eq!(target_of("work", &part).unwrap(), WORK);
+        assert!(target_of(&HOME[..HOME.len() - 1], &part).is_err());
         assert_eq!(target(HOME).unwrap(), HOME);
         assert_eq!(target("claude:unsure").unwrap(), "claude:unsure");
         assert!(target(&HOME[..HOME.len() - 1]).is_err());
@@ -802,7 +970,7 @@ mod tests {
     fn accounts_with_ids_are_imported_as_themselves() {
         let dir = tempfile::tempdir().unwrap();
         let targets = |recorded: &[Account], into, label| {
-            import_targets(dir.path(), recorded, into, label, &[])
+            import_targets(dir.path(), recorded, into, label, &ALL, &[])
                 .map(|t| {
                     t.into_iter()
                         .map(|(_, a)| (a.id.0, a.label))
@@ -827,6 +995,14 @@ mod tests {
         let alone = |into| targets(std::slice::from_ref(&home), Some(into), None);
         assert!(alone(WORK).unwrap_err().contains("recorded as"));
         assert!(alone("claude:unsure").is_err());
+        // Nor in part: a sign-in said whose all of it is.
+        let part = HistoryRange {
+            from: Some(Utc::now()),
+            until: None,
+        };
+        let recorded = std::slice::from_ref(&home);
+        let err = import_targets(dir.path(), recorded, Some(WORK), None, &part, &[]).unwrap_err();
+        assert!(err.to_string().contains("recorded as"), "{err}");
         assert_eq!(alone(HOME).unwrap(), [pair(HOME, HOME)]);
 
         // With one from before ids among them, that one's owner is needed.
