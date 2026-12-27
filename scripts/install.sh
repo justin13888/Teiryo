@@ -120,6 +120,11 @@ if [ -f "$unit" ]; then
     exit 1
   fi
 fi
+# `su` and `sudo` leave this unset, though the session it names may be there.
+run_dir="/run/user/$(id -u)"
+if $service && [ -z "${XDG_RUNTIME_DIR:-}" ] && [ -w "$run_dir" ]; then
+  export XDG_RUNTIME_DIR="$run_dir"
+fi
 if $service && ! systemctl --user show-environment >/dev/null 2>&1; then
   echo "install: the service needs a systemd user session, and there is none to talk to" >&2
   echo "install: (after \`su\` or \`sudo\`, log in as this user instead, or use \`machinectl shell\`)" >&2
@@ -127,6 +132,28 @@ if $service && ! systemctl --user show-environment >/dev/null 2>&1; then
 fi
 
 realdir() { CDPATH='' cd -- "$1" && pwd -P; }
+
+# systemd looks for units where *its* XDG_CONFIG_HOME points, which one set only
+# in a shell's startup file does not change. Found out now, not once the old
+# daemon has been stopped for a service that cannot be started.
+if $service; then
+  unit_dir=$(dirname "$unit")
+  mkdir -p "$unit_dir"
+  searched=$(systemctl --user show --property=UnitPath --value)
+  seen=false
+  case " $searched " in *" $unit_dir "*) seen=true ;; esac
+  for dir in $searched; do
+    if [ -d "$dir" ] && [ "$(realdir "$dir")" = "$(realdir "$unit_dir")" ]; then
+      seen=true
+    fi
+  done
+  if ! $seen; then
+    echo "install: systemd does not look for units in $unit_dir" >&2
+    echo "install: it does not know this shell's XDG_CONFIG_HOME; set that in" >&2
+    echo "install: ~/.config/environment.d/ and log in again, or install with it unset" >&2
+    exit 1
+  fi
+fi
 
 uid=$(id -u)
 
@@ -275,7 +302,7 @@ fi
 
 for binary in teiryo teiryod; do
   if ! command -v "$binary" >/dev/null 2>&1; then
-    echo "install: $binary is installed but not on PATH — add $dest to PATH and re-run" >&2
+    echo "install: $binary is installed but not on PATH — add $dest to PATH and re-run with the same options" >&2
     if [ "$dest" = "$HOME/.local/bin" ]; then
       echo "install: (on many Linux systems a new login shell adds ~/.local/bin once it exists)" >&2
     fi
@@ -351,6 +378,65 @@ installed_daemon_running() {
   return 1
 }
 
+# A value inside double quotes in a unit file: backslashes and quotes are
+# escaped, and `%` starts a specifier.
+unit_escape() { printf '%s' "$1" | sed 's/[\\"]/\\&/g; s/%/%%/g'; }
+
+# The unit's Environment= lines. A service sees nothing of what the shell sets,
+# and these decide which database, logins and settings the daemon uses and how
+# it reaches the network. One this shell does not set is kept from the unit
+# being replaced, so that an upgrade from a barer shell does not switch the
+# daemon to another database; one set to nothing is dropped.
+unit_environment() {
+  for name in XDG_DATA_HOME XDG_CONFIG_HOME TEIRYO_CLAUDE_ACCOUNTS TEIRYOD_LOG \
+    HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY \
+    http_proxy https_proxy all_proxy no_proxy SSL_CERT_FILE SSL_CERT_DIR; do
+    if eval "[ -n \"\${$name+set}\" ]"; then
+      eval "value=\$$name"
+      # shellcheck disable=SC2154 # set by the eval
+      case "$value" in
+        "") ;;
+        *"
+"*) echo "install: warning: $name spans lines, so the service goes without it" >&2 ;;
+        *) echo "Environment=\"$name=$(unit_escape "$value")\"" ;;
+      esac
+    elif [ -f "$unit" ] && grep "^Environment=\"$name=" "$unit"; then
+      echo "install: the service keeps the $name it had; to drop it, install with $name= set to nothing" >&2
+    fi
+  done
+}
+
+# Before the running daemon is stopped, so that a failure here leaves it alone.
+# Readable by the user alone: a proxy's address can hold a password.
+if $service; then
+  (
+    umask 077
+    {
+      echo "$unit_mark"
+      echo "[Unit]"
+      echo "Description=Teiryo daemon: polls usage quotas"
+      echo
+      echo "[Service]"
+      echo "Type=exec"
+      # No variable is expanded in the program's own path, so `$` stays as it is.
+      echo "ExecStart=\"$(unit_escape "$daemon")\""
+      unit_environment
+      # Also after a clean exit: a client can ask the daemon to stop, and one
+      # that finds another daemon running exits at once, to take over later.
+      echo "Restart=always"
+      echo "RestartSec=30"
+      # Longer than the daemon takes to finish renewing a login.
+      echo "TimeoutStopSec=45"
+      echo
+      echo "[Install]"
+      echo "WantedBy=default.target"
+    } >"$unit.new"
+  )
+  mv -f "$unit.new" "$unit"
+  systemctl --user daemon-reload
+  systemctl --user --quiet enable teiryod.service
+fi
+
 # A daemon outlives the TUI, and the two ship together with no protocol
 # compatibility: left running across an upgrade, the old one keeps the socket
 # and keeps serving the old code (a new TUI would replace it, but only once one
@@ -367,7 +453,8 @@ if [ -n "$pids" ]; then
   waited=0
   while [ -n "$(live_daemon_pids)" ]; do
     waited=$((waited + 1))
-    if [ "$waited" -gt 50 ]; then
+    # Normally gone at once; a login being renewed is finished first.
+    if [ "$waited" -gt 350 ]; then
       # shellcheck disable=SC2046 # one word per pid
       kill -KILL $(live_daemon_pids) 2>/dev/null || true
       break
@@ -401,40 +488,11 @@ elif [ "$held" != 0 ]; then
   exit 1
 fi
 
-# A value inside double quotes in a unit file: backslashes and quotes are
-# escaped, and `%` starts a specifier.
-unit_escape() { printf '%s' "$1" | sed 's/[\\"]/\\&/g; s/%/%%/g'; }
-
 if $service; then
-  mkdir -p "$(dirname "$unit")"
-  {
-    echo "$unit_mark"
-    echo "[Unit]"
-    echo "Description=Teiryo daemon: polls usage quotas"
-    echo
-    echo "[Service]"
-    echo "Type=exec"
-    # No variable is expanded in the program's own path, so `$` stays as it is.
-    echo "ExecStart=\"$(unit_escape "$daemon")\""
-    # A user service does not see what the shell sets, and these two decide
-    # which database, logins and settings the daemon uses.
-    for name in XDG_DATA_HOME XDG_CONFIG_HOME; do
-      eval "value=\${$name:-}"
-      # shellcheck disable=SC2154 # set by the eval
-      [ -z "$value" ] || echo "Environment=\"$name=$(unit_escape "$value")\""
-    done
-    # Also after a clean exit: a client can ask the daemon to stop, and one
-    # that finds another daemon running exits at once, to take over later.
-    echo "Restart=always"
-    echo "RestartSec=30"
-    echo
-    echo "[Install]"
-    echo "WantedBy=default.target"
-  } >"$unit.new"
-  mv -f "$unit.new" "$unit"
-  systemctl --user daemon-reload
-  systemctl --user --quiet enable teiryod.service
-  systemctl --user start teiryod.service
+  if ! systemctl --user start teiryod.service; then
+    echo "install: the service did not start; see: journalctl --user -u teiryod" >&2
+    exit 1
+  fi
 # teiryod does not detach itself — the TUI is what normally starts it in a
 # session of its own — so the script has to: in a session of its own, so a
 # Ctrl-C during the wait below cannot reach it. Its output is appended to the

@@ -34,11 +34,17 @@ curl -fsSL https://raw.githubusercontent.com/justin13888/Teiryo/master/scripts/i
 sudo loginctl enable-linger "$(id -un)"   # also from boot and after logout
 ```
 
+If the installer stops because `~/.local/bin` is not on `PATH`, add it (a new login shell often does) and run the same command again, `--service` included.
+
+The service uses the data and config directories, `TEIRYO_CLAUDE_ACCOUNTS`, `TEIRYOD_LOG`, proxy and `SSL_CERT_*` settings of the shell that installed it. Later installs keep the ones their shell does not set. To drop one, install with it set to nothing, such as `HTTPS_PROXY=`.
+
 Stop it with `systemctl --user stop teiryod`. If a client stops the daemon instead, it is back within 30 seconds. If an open TUI started the daemon before the service did, the service waits for that one to end: quit `teiryo` and run `pkill -x -u "$USER" teiryod`.
 
 ## Importing history
 
-`teiryod account import DIR` adds the history of another teiryo: another user's, another host's, or an old backup. `DIR` needs `teiryo.db`, `teiryo.db-wal` if there is one, and `identity.json`, which says whose history it is:
+`teiryod account import DIR` adds the history of another teiryo: another user's, another host's, or an old backup. `DIR` needs `teiryo.db`, and `teiryo.db-wal` if there is one. Every account in it is imported as itself, so a copy of `~/.local/share/teiryo` made with teiryod stopped is enough.
+
+Versions that read `~/.claude` recorded any login as `claude:default`. For a history from one of those, `DIR` also needs `identity.json`, which says whose it is:
 
 ```json
 {"accountUuid": "…", "organizationUuid": "…", "emailAddress": "…"}
@@ -64,6 +70,8 @@ systemctl --user start teiryod   # if it is a service; otherwise open teiryo
 
 - The order does not matter: an account can be imported before or after it is added.
 - Importing works on a copy, and importing again adds only what is missing.
+- `(new here)` after an id means that no account had it before. If you expected one to, check the id before you import without `--dry-run`.
+- `--into ACCOUNT` names the account of a `claude:default` history instead. It is refused when `identity.json` names a different one.
 - If `identity.json` has no ids (that user had logged out), pass `--into claude:NAME` to import under a made-up id, and `teiryod account merge claude:NAME ACCOUNT` once the account is known.
 - `merge` cannot be undone. Copy `teiryo.db*` from `~/.local/share/teiryo` first if you are not sure of the account.
 - Older versions recorded every login as one account. If a user's Claude Code was ever switched to another account, its history mixes both, and importing cannot tell them apart.
